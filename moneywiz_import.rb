@@ -859,10 +859,10 @@ module MoneyWizImport
       found.max_by { |path| [File.mtime(path), path == beside_path ? 0 : 1] }
     end
 
-    # Same lookup, but a stray export is adopted into the run folder first,
-    # replacing the copy an earlier apply left there.
-    def self.locate_decisions(plan, run_dir, search: HOME_SEARCH)
-      found = find_decisions(plan, run_dir, search: search)
+    # After a successful apply, a stray export is adopted into the run folder,
+    # replacing the copy an earlier apply left there. A failed apply leaves it
+    # where it was, so the bare command still offers to apply it.
+    def self.adopt_decisions(found, run_dir)
       beside = File.join(run_dir, "decisions.json")
       return found if found.nil? || found == beside
       warn "Adopting #{found} into #{run_dir}#{File.exist?(beside) ? ' (replacing the decisions applied earlier)' : ''}"
@@ -906,8 +906,8 @@ module MoneyWizImport
       raise Error, "No Report-YYYY-MM-DD.xlsx found in #{downloads}; pass a statement path to import" unless report
       puts "Statement: #{report} (modified #{File.mtime(report).strftime('%Y-%m-%d %H:%M')})"
       plans = plans_for(Digest::SHA256.file(report).hexdigest, imports: imports)
-      # Only a file saved from the review page counts here: apply moves that file
-      # beside the plan, so a copy already there means the plan was applied.
+      # Only a file saved from the review page counts here: a successful apply moves
+      # that file beside the plan, so a copy already there means the plan was applied.
       reviewed = plans.filter_map do |path, plan|
         decisions = find_decisions(plan, File.dirname(path), search: search, beside: false)
         [path, plan, decisions] if decisions
@@ -1023,13 +1023,14 @@ module MoneyWizImport
         plan_path = File.expand_path(argv.first)
         plan = JSON.parse(File.read(plan_path))
         # The review page saves decisions.json beside plan.json; --decisions overrides.
-        decisions_path = options[:decisions] || locate_decisions(plan, File.dirname(plan_path))
+        decisions_path = options[:decisions] || find_decisions(plan, File.dirname(plan_path))
         decision_file = nil
         if decisions_path
           decision_file = read_decision_file(decisions_path, plan.fetch("sources"))
           puts "Decisions: #{File.expand_path(decisions_path)} (#{decision_file.fetch('decisions').size} decisions)"
         end
         runner.apply(plan, decision_file)
+        adopt_decisions(decisions_path, File.dirname(plan_path)) unless options[:decisions]
         return
       end
       raise Error, "accounts takes no files" if command == "accounts" && !argv.empty?

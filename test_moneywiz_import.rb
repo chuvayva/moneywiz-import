@@ -326,28 +326,28 @@ class MoneyWizImportTest < Minitest::Test
     end
   end
 
-  def test_locate_decisions_prefers_run_folder_then_adopts_a_matching_stray
+  def test_find_decisions_prefers_run_folder_then_adopts_a_matching_stray
     Dir.mktmpdir do |dir|
       run, docs = File.join(dir, "run"), File.join(dir, "Documents")
       FileUtils.mkdir_p(run)
       FileUtils.mkdir_p(docs)
       plan = { "id" => "abc" }
-      assert_nil M::CLI.locate_decisions(plan, run, search: [docs])
+      assert_nil M::CLI.adopt_decisions(M::CLI.find_decisions(plan, run, search: [docs]), run)
       File.write(File.join(docs, "decisions.json"), JSON.generate("type" => "moneywiz-decisions", "plan_id" => "abc", "decisions" => {}))
       File.write(File.join(docs, "other.json"), JSON.generate("plan_id" => "zzz"))
       File.write(File.join(docs, "broken.json"), "{")
-      found = capture_io { @found = M::CLI.locate_decisions(plan, run, search: [docs]) }
+      found = capture_io { @found = M::CLI.adopt_decisions(M::CLI.find_decisions(plan, run, search: [docs]), run) }
       assert_equal File.join(run, "decisions.json"), @found
       assert_includes found.last, "Adopting"
       refute File.exist?(File.join(docs, "decisions.json")), "the stray file is moved, not copied"
-      assert_equal File.join(run, "decisions.json"), M::CLI.locate_decisions(plan, run, search: [docs])
+      assert_equal File.join(run, "decisions.json"), M::CLI.adopt_decisions(M::CLI.find_decisions(plan, run, search: [docs]), run)
       # A newer export beside an adopted copy is the reviewer's latest word and replaces it.
       later = File.join(docs, "again.json")
       File.write(later, JSON.generate("plan_id" => "abc", "decisions" => { "b1" => { "action" => "skip" } }))
       File.utime(Time.now + 60, Time.now + 60, later)
       assert_equal later, M::CLI.find_decisions(plan, run, search: [docs])
       assert_equal later, M::CLI.find_decisions(plan, run, search: [docs], beside: false), "beside: false still sees the stray"
-      found = capture_io { @found = M::CLI.locate_decisions(plan, run, search: [docs]) }
+      found = capture_io { @found = M::CLI.adopt_decisions(M::CLI.find_decisions(plan, run, search: [docs]), run) }
       assert_includes found.last, "replacing"
       assert_equal File.join(run, "decisions.json"), @found
       assert_includes File.read(@found), "skip"
@@ -355,7 +355,7 @@ class MoneyWizImportTest < Minitest::Test
       File.write(File.join(docs, "a.json"), JSON.generate("plan_id" => "abc"))
       File.write(File.join(docs, "b.json"), JSON.generate("plan_id" => "abc"))
       FileUtils.rm(File.join(run, "decisions.json"))
-      assert_raises(M::Error) { M::CLI.locate_decisions(plan, run, search: [docs]) }
+      assert_raises(M::Error) { M::CLI.adopt_decisions(M::CLI.find_decisions(plan, run, search: [docs]), run) }
     end
   end
 
@@ -413,7 +413,7 @@ class MoneyWizImportTest < Minitest::Test
       auto.call("n\n")
       assert_nil @result
 
-      # Apply adopts the export beside the plan; that copy means "done", not "apply again".
+      # A successful apply adopts the export beside the plan; that copy means "done", not "apply again".
       FileUtils.mv(File.join(docs, "moneywiz-decisions-abc123.json"), File.join(run, "decisions.json"))
       out = auto.call("y\n")
       assert_equal ["import", [report]], @result

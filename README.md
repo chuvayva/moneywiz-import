@@ -51,8 +51,9 @@ exists for that exact file, and always asks before doing anything:
 Answering anything but `y`/`yes` exits without changes. The flow takes no files or
 `--out`/`--decisions`/`--snapshot`; use the named commands for those. Only a file
 saved from the review page into Documents or Downloads counts as "ready to apply":
-apply moves that file beside the plan, so a copy already there means the plan was
-applied. To apply the same plan again after changing decisions, save a new file
+a successful apply moves that file beside the plan, so a copy already there means
+the plan was applied; a failed apply (MoneyWiz not running, statement changed)
+leaves it where it was. To apply the same plan again after changing decisions, save a new file
 from the page; the newest file wins and replaces the earlier copy. An apply that
 stopped early can also be repeated with the explicit `apply` command.
 
@@ -149,7 +150,7 @@ is temporary recovery storage, not your durable import ledger.
 A page opened from disk cannot write to its own folder or see where a file went,
 so the picker has to be pointed at the run folder by hand. If the file ends up in
 Documents or Downloads instead, `apply` still finds it: a JSON file there that
-belongs to this exact plan is moved into the run folder and used. When both a
+belongs to this exact plan is used, and moved into the run folder once apply succeeds. When both a
 file beside the plan and one in those folders exist, the newest wins. Safari and
 Firefox have no picker and download the file, which the same lookup covers. For
 any other location, set the path in the **Workflow & commands** tab, which then
