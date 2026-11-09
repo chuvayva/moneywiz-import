@@ -180,8 +180,9 @@ when present, or the file given with `--decisions PATH`, and then:
    run before anything is sent.
 5. Durably reserves that entry, sends its MoneyWiz URL, and verifies the resulting
    app record through a fresh backup before moving to the next one. Transfers carry
-   no marker to search for, so they are recorded as imported without a MoneyWiz ID
-   and are not verified; check those in the app yourself.
+   no marker, so their record is the single new one in the backup with the row's
+   account, amount and date; its MoneyWiz ID is claimed before the next row is
+   rechecked, so a same-amount row nearby does not mistake it for a duplicate.
 6. Stops if a save cannot be confirmed. It does not blindly retry.
 
 Review and deferred entries remain untouched. You can apply with zero New entries

@@ -755,26 +755,23 @@ module MoneyWizImport
           state[entry["id"]] = { "status" => "dispatching", "at" => Time.now.utc.iso8601 }
           save(state)
           @opener.call(MoneyWizImport.url(entry))
-          # A record sent without a marker cannot be picked out of the backup, so it
-          # is recorded as imported without a GID rather than searched for. The row
-          # is never proposed again; reconcile the app record by eye.
-          unless MoneyWizImport.memo(entry)
-            state[entry["id"]] = { "status" => "imported" }
-            save(state)
-            count += 1
-            puts "Sent #{count}/#{shown.size}: #{entry['occurred'][0, 10]} #{MoneyWizImport.money(entry['cents'])} #{entry['currency']} (unmarked, not verified)"
-            next
+          # A record sent without a marker is found as the single new record that
+          # fits it. Its GID must be claimed before the next row is rechecked:
+          # otherwise a same-amount row nearby sees it as a possible duplicate.
+          marked = MoneyWizImport.memo(entry)
+          before = fresh.transactions.to_h { |t| [t["gid"], true] } unless marked
+          fits = lambda do |t|
+            t["account"] == entry["account"] && t["currency"] == entry["currency"] && t["cents"] == entry["cents"] &&
+              t["date"] == entry["occurred"][0, 10] && (!entry["category"] || t["category"] == entry["category"])
           end
           deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @config.fetch("verification_seconds", 60)
           verified = nil
           loop do
             path = @snapshotter.call
             begin
-              matches = Reference.new(path).marker(entry["id"])
-              if matches.size == 1
-                t = matches.first
-                verified = t if t["account"] == entry["account"] && t["currency"] == entry["currency"] && t["cents"] == entry["cents"] && t["date"] == entry["occurred"][0, 10] && (!entry["category"] || t["category"] == entry["category"])
-              end
+              snapshot = Reference.new(path)
+              matches = marked ? snapshot.marker(entry["id"]) : snapshot.transactions.reject { |t| before[t["gid"]] }.select(&fits)
+              verified = matches.first if matches.size == 1 && fits.call(matches.first)
             rescue StandardError
               File.delete(path) if File.exist?(path)
               raise

@@ -188,10 +188,38 @@ class MoneyWizImportTest < Minitest::Test
       capture_io { runner.apply(plan); runner.apply(plan) }
       assert_equal 1, calls.size, "the ledger alone keeps it from being sent twice"
       refute_includes calls.first, "memo="
-      assert_equal({ "status" => "imported" }, runner.ledger["bank1"])
-      # A later import sees no marker and no GID, and still keeps the row off New.
+      assert_equal({ "status" => "imported", "gid" => "created-1" }, runner.ledger["bank1"], "found as the one new record that fits")
+      # Even once that record is edited away, the ledger keeps the row off New.
       entry = plan([transfer], [], ledger: runner.ledger).first
       assert_equal "existing", entry["status"]
+    end
+  end
+
+  # Seen applying Report-2026-10-31: a +500 incoming transfer was sent unmarked,
+  # and the recheck before the next day's +500 cash deposit took the transfer's
+  # fresh, unclaimed record for that deposit's possible duplicate and stopped.
+  def test_record_of_an_unmarked_send_is_claimed_before_the_next_row_is_rechecked
+    transfer = bank(kind: "Outgoing Transfer", payee: "Outgoing Transfer", merchant: nil, amount: -50_000)
+    # A verified row in between refreshes the snapshot the next recheck reads.
+    fee = bank(id: "bank2", amount: -4500)
+    deposit = bank(id: "bank3", amount: -50_000, date: "2026-09-02", payee: "Cash", merchant: "Cash, Tbilisi")
+    with_fake_application(banks: [transfer, fee, deposit]) do |dir, plan, calls, snapshots, opener|
+      runner = M::Runner.new(@config, state_path: File.join(dir, "ledger.json"), snapshotter: snapshots, opener: opener)
+      plan = plan.merge("entries" => [transfer, fee, deposit].map { |e| e.merge("status" => "new") })
+      out, = capture_io { runner.apply(plan) }
+      assert_equal 3, calls.size
+      assert_equal %w[created-1 created-2 created-3], %w[bank1 bank2 bank3].map { |id| runner.ledger.dig(id, "gid") }
+      refute_includes out, "not verified"
+    end
+  end
+
+  def test_unmarked_send_without_a_single_fitting_new_record_keeps_its_reservation
+    transfer = bank(kind: "Outgoing Transfer", payee: "Outgoing Transfer", merchant: nil)
+    with_fake_application(banks: [transfer]) do |dir, plan, calls, snapshots, _|
+      runner = M::Runner.new(@config, state_path: File.join(dir, "ledger.json"), snapshotter: snapshots, opener: ->(url) { calls << url })
+      error = assert_raises(M::Error) { runner.apply(plan.merge("entries" => [transfer.merge("status" => "new")])) }
+      assert_includes error.message, "Save unconfirmed"
+      assert_equal "dispatching", runner.ledger.dig("bank1", "status")
     end
   end
 
@@ -475,7 +503,7 @@ class MoneyWizImportTest < Minitest::Test
         calls << url
         params = URI.decode_www_form(URI(url).query).to_h
         db.execute("INSERT INTO ZSYNCOBJECT (Z_PK,Z_ENT,ZGID,ZACCOUNT2,ZDATE1,ZAMOUNT1,ZDESC2,ZNOTES1) VALUES (?,48,?,1,?,?,?,?)",
-                   [calls.size + 1, "created-#{calls.size}", Time.local(2026, 9, 1, 12).to_i - 978_307_200, params.fetch("amount").to_f * -1, params.fetch("description"), params["memo"].to_s])
+                   [calls.size + 1, "created-#{calls.size}", Time.local(*params.fetch("date").scan(/\d+/).map(&:to_i)).to_i - 978_307_200, params.fetch("amount").to_f * -1, params.fetch("description"), params["memo"].to_s])
       end
       M::CLI.stub(:load_bank, banks) do
         yield dir, plan, calls, snapshots, save_in_fake_app
