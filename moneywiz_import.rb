@@ -86,6 +86,19 @@ module MoneyWizImport
     File.delete(temp) if temp && File.exist?(temp)
   end
 
+  # The bank writes the same text in an XLSX statement's Details column and in the
+  # internet bank's "nomination" field. `fallback_date` stands in for rows that
+  # carry no purchase timestamp.
+  def self.describe(description, fallback_date)
+    stamp = description[/\bDate: (\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}(?::\d{2})?)/, 1]
+    occurred = stamp ? DateTime.strptime(stamp, stamp.length == 19 ? "%d/%m/%Y %H:%M:%S" : "%d/%m/%Y %H:%M").strftime("%Y-%m-%d %H:%M:%S") : "#{fallback_date} 12:00:00"
+    merchant = description[/Merchant: ([^;]+)/, 1]&.strip
+    counterparty = description[/(?:Sender|Beneficiary): ([^;]+)/, 1]&.strip
+    kind = description.include?("Foreign Exchange") ? "FX" : description.split(" - ").first
+    { "stamp" => stamp, "occurred" => occurred, "merchant" => merchant, "counterparty" => counterparty, "kind" => kind,
+      "payment_code" => description[/payment code\s*-\s*(\d+)/i, 1] }
+  end
+
   # SQLite's online backup includes committed WAL pages. The source is read-only;
   # every SELECT used for reconciliation runs against the resulting copy.
   class Snapshot
@@ -196,11 +209,7 @@ module MoneyWizImport
         next [] if row["A"] == "Balance" || row.values.all? { |v| v.to_s.empty? }
         posted = Date.strptime(row.fetch("A"), "%d/%m/%Y").iso8601
         description = row.fetch("B").strip
-        stamp = description[/\bDate: (\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}(?::\d{2})?)/, 1]
-        occurred = stamp ? DateTime.strptime(stamp, stamp.length == 19 ? "%d/%m/%Y %H:%M:%S" : "%d/%m/%Y %H:%M").strftime("%Y-%m-%d %H:%M:%S") : "#{posted} 12:00:00"
-        merchant = description[/Merchant: ([^;]+)/, 1]&.strip
-        counterparty = description[/(?:Sender|Beneficiary): ([^;]+)/, 1]&.strip
-        kind = description.include?("Foreign Exchange") ? "FX" : description.split(" - ").first
+        stamp, occurred, merchant, counterparty, kind, payment_code = MoneyWizImport.describe(description, posted).values_at("stamp", "occurred", "merchant", "counterparty", "kind", "payment_code")
         # Purchases are titled by merchant. Transfers, FX and other non-purchases
         # keep the bank's row type as their MoneyWiz description, uncategorized,
         # so they are easy to find and reclassify in the app later.
@@ -210,7 +219,6 @@ module MoneyWizImport
           amount = MoneyWizImport.cents(row[column])
           next if amount.zero?
           # Purchase identity excludes mutable posting date and export filename.
-          payment_code = description[/payment code\s*-\s*(\d+)/i, 1]
           identity = if payment_code
                        [@account_number, currency, amount, "payment-code", payment_code]
                      elsif merchant && stamp
@@ -233,6 +241,49 @@ module MoneyWizImport
         t["id"] = "bog-v1-#{t['fingerprint']}-#{ordinals[t['fingerprint']]}"
         t["indistinguishable_count"] = counts.fetch(t["fingerprint"])
       end
+    end
+  end
+
+  # Operations saved from the internet bank (ibank.bog.ge) by ibank_fetch.js: the
+  # JSON the site itself loads for its Operations page. Unlike a statement row,
+  # every operation has the bank's own entry ID and names its sub-account.
+  class IbankStatement
+    attr_reader :transactions
+
+    def initialize(path)
+      @path = File.expand_path(path)
+      data = JSON.parse(File.read(@path))
+      rows = data.is_a?(Hash) && (data["rows"] || data["data"])
+      raise Error, "Expected an iBank download with a \"rows\" list" unless rows.is_a?(Array)
+      labels = (data["accounts"] || []).to_h { |a| [a["key"].to_s, [a["name"], a["currency"]].compact.join(" ")] }
+      # Today's operations carry status "A" until the bank posts them. They are
+      # imported like the rest, at the user's request.
+      @transactions = rows.each_with_index.filter_map do |row, index|
+        cents = MoneyWizImport.cents(row.fetch("oppositeAmount"))
+        next if cents.zero?
+        description = row.fetch("nomination").strip
+        posted = Date.iso8601(row.fetch("postDate")[0, 10]).iso8601
+        parsed = MoneyWizImport.describe(description, Date.iso8601(row.fetch("operationDate")[0, 10]).iso8601)
+        merchant, counterparty, kind = parsed.values_at("merchant", "counterparty", "kind")
+        entry_id = row.fetch("entryId").to_s
+        raise Error, "Unexpected entry ID #{entry_id.inspect}" unless entry_id.match?(/\A\d+\z/)
+        account_key = row.fetch("accountKey").to_s
+        # Same titles as a statement row, except that a payment without a card
+        # merchant (utilities, mobile top-ups) is titled by the bank's own name for it.
+        title = row["operationTitle"].to_s.strip
+        payee = kind == "Payment" ? merchant&.split(",")&.first || counterparty || (title.empty? ? kind : title) : kind
+        { "id" => "bog-v2-#{entry_id}", "currency" => row.fetch("ccy"), "cents" => cents,
+          "posted" => posted, "occurred" => parsed.fetch("occurred"), "merchant" => merchant,
+          "payee" => payee, "counterparty" => counterparty, "description" => description, "row" => index + 1,
+          "source" => @path, "kind" => kind, "bank_payment_code" => parsed["payment_code"],
+          "account_key" => account_key, "bank_account" => labels[account_key] || account_key, "bank_status" => row.fetch("status"),
+          "doc_key" => row["docKey"]&.to_s,
+          "indistinguishable_count" => 1 }
+      end
+      repeated = @transactions.map { |t| t["id"] }.tally.select { |_, count| count > 1 }.keys
+      raise Error, "Entry IDs repeat in #{@path}: #{repeated.first(3).join(', ')}" unless repeated.empty?
+    rescue KeyError, Date::Error, ArgumentError, JSON::ParserError => e
+      raise Error, "Invalid iBank download #{@path}: #{e.message}"
     end
   end
 
@@ -329,7 +380,7 @@ module MoneyWizImport
       b["account"] == t["account"] && b["currency"] == t["currency"]
     end
 
-    MARKER = /\[(bog-v1-[0-9a-f]{64}-\d+)\]/
+    MARKER = /\[(bog-v1-[0-9a-f]{64}-\d+|bog-v2-\d+)\]/
 
     # Transactions already claimed by another bank row are never candidates:
     # rows created by this importer carry a marker, and matched/imported rows
@@ -378,14 +429,27 @@ module MoneyWizImport
       t if remembered["bank_cents"] == b["cents"] && remembered["matched_cents"] == t["cents"]
     end
 
+    # Several bank accounts can be one account in MoneyWiz. A transfer between
+    # them changes nothing there: the bank lists its two legs under one document
+    # key, and both land on the same MoneyWiz account with opposite amounts.
+    def own_transfers
+      @bank.select { |b| b["doc_key"] && b["account"] }.group_by { |b| [b["doc_key"], b["account"], b["currency"]] }.each_value.flat_map do |legs|
+        legs.size == 2 && legs.sum { |b| b["cents"] }.zero? && legs.map { |b| b["account_key"] }.uniq.size == 2 ? legs : []
+      end.to_h { |b| [b["id"], true] }
+    end
+
     def exact_candidates(b, days)
       pool.select { |t| same_account?(b, t) && b["cents"] == t["cents"] && distance(b, t) <= days }
     end
 
     def build
-      @bank.each { |b| b["account"] = @config.fetch("accounts")[b["currency"]] }
+      # A statement covers one multi-currency account, so its rows are told apart
+      # by currency. An iBank download covers every account of the client, so its
+      # rows name the bank's sub-account.
+      @bank.each { |b| b["account"] = b["account_key"] ? @config.fetch("ibank_accounts", {})[b["account_key"]] : @config.fetch("accounts")[b["currency"]] }
       validate_accounts
-      edges = @bank.to_h { |b| [b["id"], exact_candidates(b, @config.fetch("match_days", 5))] }
+      own = own_transfers
+      edges = @bank.to_h { |b| [b["id"], own[b["id"]] ? [] : exact_candidates(b, @config.fetch("match_days", 5))] }
       claims = Hash.new { |h, k| h[k] = [] }
       edges.each { |id, candidates| candidates.each { |t| claims[t["gid"]] << id } }
       selected = {}
@@ -450,10 +514,13 @@ module MoneyWizImport
           entry.merge("status" => "review", "reason" => "marker conflicts with account/amount or appears more than once")
         elsif remembered
           entry.merge("status" => "review", "reason" => "previous dispatch or mapping unresolved; never automatically retry")
+        elsif own[b["id"]]
+          entry.merge("status" => "skip", "reason" => "transfer between bank accounts that are one MoneyWiz account")
         elsif b["indistinguishable_count"] > 1
           entry.merge("status" => "review", "reason" => "indistinguishable bank rows; ordinal is not a true bank ID")
         elsif b["account"].nil?
-          entry.merge("status" => "review", "reason" => "missing account mapping")
+          reason = b["account_key"] ? "bank account #{b['bank_account']} (key #{b['account_key']}) is not listed in ibank_accounts in config.json" : "missing account mapping"
+          entry.merge("status" => "review", "reason" => reason)
         elsif selected[b["id"]]
           entry.merge("status" => "existing", "reason" => "reciprocal exact amount/account and closest date", "match_gid" => selected[b["id"]]["gid"])
         else
@@ -512,7 +579,8 @@ module MoneyWizImport
     end
 
     def validate_accounts
-      @config.fetch("accounts").each do |currency, name|
+      pairs = @config.fetch("accounts").to_a | @bank.select { |b| b["account_key"] && b["account"] }.map { |b| [b["currency"], b["account"]] }
+      pairs.each do |currency, name|
         accounts = @reference.accounts.select { |a| a["name"] == name && a["currency"] == currency && !a["archived"] }
         raise Error, "Account mapping #{currency} -> #{name.inspect} is missing, archived, or ambiguous" unless accounts.size == 1
         compact = name.gsub(/[[:space:]]/, "")
@@ -520,20 +588,13 @@ module MoneyWizImport
       end
     end
 
-    # Card statements carry exact amounts, so a nearby entry with a slightly
-    # different amount is another purchase, not this one. Only an entry whose
-    # title names the merchant is worth a look when the amount differs.
+    # Card statements carry exact amounts, so an entry with a different amount is
+    # another purchase, whatever its title. Only entries of exactly this amount
+    # that could not be paired one to one keep the row on review.
     def classify_unmatched(entry, taken = {})
-      merchant = MoneyWizImport.normalize(entry["payee"])
-      nearby = pool.select do |t|
-        next false if taken[t["gid"]] || merchant.empty?
-        next false unless same_account?(entry, t) && distance(entry, t) <= @config.fetch("review_days", 10)
-        next false unless (entry["cents"] <=> 0) == (t["cents"] <=> 0)
-        MoneyWizImport.normalize(t["description"] + " " + t["payee"]).include?(merchant)
-      end
-      entry["candidates"] = (entry["candidates"] + nearby).uniq { |t| t["gid"] }
+      entry["candidates"] = entry["candidates"].reject { |t| taken[t["gid"]] }
       if !entry["candidates"].empty?
-        entry.merge("status" => "review", "reason" => "possible duplicate: date, amount, title, or competing match")
+        entry.merge("status" => "review", "reason" => "same amount as an existing entry, but no one-to-one match")
       elsif entry["kind"] != "Payment"
         entry.merge("status" => "new", "reason" => "#{entry['kind']}: created uncategorized with that title; adjust in MoneyWiz later")
       else
@@ -604,7 +665,7 @@ module MoneyWizImport
   end
 
   class Runner
-    PLAN_CONFIG_KEYS = %w[database timezone accounts match_days review_days payees].freeze
+    PLAN_CONFIG_KEYS = %w[database timezone accounts ibank_accounts match_days payees].freeze
 
     def initialize(config, state_path: File.join(PRIVATE, "ledger.json"), snapshotter: nil, opener: nil)
       @config, @state_path = config, state_path
@@ -876,6 +937,33 @@ module MoneyWizImport
       nil
     end
 
+    IBANK = File.join(PRIVATE, "ibank")
+    IBANK_NAME = /\Astatements-(\d{4}-\d{2}-\d{2})\.json\z/
+
+    # Downloads from the internet bank are saved as statements-YYYY-MM-DD.json,
+    # named by the last day they cover.
+    def self.latest_ibank(directory = IBANK)
+      Dir.children(directory).select { |name| name.match?(IBANK_NAME) }.map { |name| File.join(directory, name) }
+         .max_by { |path| [File.basename(path)[IBANK_NAME, 1], File.mtime(path)] }
+    rescue Errno::ENOENT
+      nil
+    end
+
+    # Writes the browser script for the next download. Without --from it starts a
+    # week before the previous download ended: operations the bank had not posted
+    # then are picked up now, and the rest are recognized by their entry IDs.
+    def self.fetch_script(from, directory: IBANK, today: Date.today)
+      previous = latest_ibank(directory)
+      from ||= (Date.iso8601(File.basename(previous)[IBANK_NAME, 1]) - 7).iso8601 if previous
+      raise Error, "No earlier download in #{directory}; pass --from YYYY-MM-DD" unless from
+      first = Date.iso8601(from)
+      raise Error, "--from #{from} is after today" if first > today
+      script = File.join(directory, "fetch.js")
+      FileUtils.mkdir_p(directory, mode: 0o700)
+      File.write(script, File.read(File.join(ROOT, "ibank_fetch.js")).gsub("__FROM__", first.iso8601).gsub("__TO__", today.iso8601), perm: 0o600)
+      [script, File.join(directory, "statements-#{today.iso8601}.json")]
+    end
+
     # Plans built from exactly this statement, newest first.
     def self.plans_for(sha256, imports: File.join(PRIVATE, "imports"))
       Dir.glob(File.join(imports, "*", "plan.json")).filter_map do |path|
@@ -895,12 +983,13 @@ module MoneyWizImport
       %w[y yes].include?(answer.to_s.strip.downcase)
     end
 
-    # No arguments: find the newest bank export in Downloads and, depending on
-    # what already exists for it, offer to import it or to apply its reviewed
+    # No arguments: find the newest bank export (an XLSX statement in Downloads or
+    # an iBank download in private/ibank, whichever was saved last) and, depending
+    # on what already exists for it, offer to import it or to apply its reviewed
     # decisions. Returns the command and files to run, or nil when declined.
-    def self.auto(downloads: DOWNLOADS, imports: File.join(PRIVATE, "imports"), search: HOME_SEARCH)
-      report = latest_report(downloads)
-      raise Error, "No Report-YYYY-MM-DD.xlsx found in #{downloads}; pass a statement path to import" unless report
+    def self.auto(downloads: DOWNLOADS, imports: File.join(PRIVATE, "imports"), search: HOME_SEARCH, ibank: IBANK)
+      report = [latest_report(downloads), latest_ibank(ibank)].compact.max_by { |path| File.mtime(path) }
+      raise Error, "No Report-YYYY-MM-DD.xlsx in #{downloads} and no statements-YYYY-MM-DD.json in #{ibank}; pass a file to import" unless report
       puts "Statement: #{report} (modified #{File.mtime(report).strftime('%Y-%m-%d %H:%M')})"
       plans = plans_for(Digest::SHA256.file(report).hexdigest, imports: imports)
       # Only a file saved from the review page counts here: a successful apply moves
@@ -949,7 +1038,10 @@ module MoneyWizImport
     def self.load_bank(paths)
       # Identical overlapping exports contribute max multiplicity, not a union
       # by filename and not a set that silently drops repeated purchases.
-      paths.flat_map { |path| Statement.new(path).transactions }.group_by { |t| t["id"] }.map do |_, copies|
+      ibank = paths.select { |path| File.extname(path).casecmp?(".json") }
+      # The two sources name the same operation differently, so a mixed plan would list it twice.
+      raise Error, "Pass either XLSX statements or iBank JSON downloads, not both" unless ibank.empty? || ibank.size == paths.size
+      paths.flat_map { |path| (ibank.empty? ? Statement : IbankStatement).new(path).transactions }.group_by { |t| t["id"] }.map do |_, copies|
         copies.max_by { |t| t["indistinguishable_count"] }
       end.sort_by { |t| [t["occurred"], t["id"]] }
     end
@@ -961,15 +1053,19 @@ module MoneyWizImport
         o.banner = <<~HELP
           Usage: moneywiz_import [COMMAND] [files] [options]
 
-          (no command)            Find the newest Report-YYYY-MM-DD.xlsx in ~/Downloads, then ask before
-                                  importing it, or before applying it once its decisions file was saved
-          import XLSX [...]       Plan in a new private/imports folder and open the review UI; no app writes
-          plan XLSX [...]         Generate JSON, CSV and HTML; no app writes
+          (no command)            Find the newest Report-YYYY-MM-DD.xlsx in ~/Downloads or iBank download in
+                                  private/ibank, then ask before importing it, or before applying it once its
+                                  decisions file was saved
+          import FILE [...]       Plan in a new private/imports folder and open the review UI; no app writes.
+                                  FILE is an XLSX statement or an iBank JSON download (see ibank_fetch.js)
+          plan FILE [...]         Generate JSON, CSV and HTML; no app writes
           review [PLAN.json]      Open an existing plan as a static review page; no database access
           apply PLAN.json         Recheck a fresh backup, create reviewed new entries, persist matches/skips, verify saves
           resolve PLAN.json       Optional preview: the same recheck with saved decisions, written as resolved.*; no app writes
           release ID              Clear a stuck "dispatching" reservation after confirming MoneyWiz has no such record
           accounts                List account names, currencies, IDs and archive state from a backup
+          fetch-script            Write private/ibank/fetch.js, the script that downloads operations from a
+                                  signed-in ibank.bog.ge tab; --from sets the first day
 
           apply reads decisions.json beside the plan when present; --decisions FILE overrides it.
           resolve requires --decisions FILE. review defaults to private/plan.json.
@@ -981,6 +1077,7 @@ module MoneyWizImport
         o.on("--decisions PATH", "import/plan/resolve/apply: load raw or UI-exported decisions JSON") { |v| options[:decisions] = v }
         o.on("--out PATH", "import/plan/resolve: output plan.json; CSV/HTML use the same stem") { |v| options[:out] = v }
         o.on("--[no-]open", "Open the review page (default for import/review)") { |v| options[:open] = v }
+        o.on("--from DATE", "fetch-script: first day to download, YYYY-MM-DD") { |v| options[:from] = v }
         o.on("-h", "--help") { puts o; return }
       end
       parser.parse!(argv)
@@ -991,6 +1088,13 @@ module MoneyWizImport
         command, argv = auto
         return unless command
       end
+      if command == "fetch-script"
+        raise Error, "fetch-script takes only --from" unless argv.empty? && !(options[:out] || options[:decisions] || options[:snapshot])
+        script, output = fetch_script(options[:from])
+        puts "Script: #{script}\nSign in at https://ibank.bog.ge, run the script in that tab and save its result as:\n  #{output}\nThen run moneywiz_import."
+        return
+      end
+      raise Error, "--from applies only to fetch-script" if options[:from]
       raise Error, parser.to_s unless %w[import plan review resolve apply release accounts].include?(command)
       if %w[apply release review accounts].include?(command) && options[:out] || %w[release review accounts].include?(command) && options[:decisions]
         raise Error, "--out applies only to import, plan, and resolve; --decisions is not applicable to #{command}"
@@ -1079,7 +1183,7 @@ module MoneyWizImport
       html = render_review(plan, options[:out])
       puts "Plan: #{File.expand_path(options[:out])}\nCSV: #{File.expand_path(csv_path)}\nReview UI: #{html}\nNo MoneyWiz transactions were created."
       open_review(html) if options[:open] == true || command == "import" && options[:open] != false
-    rescue Error, OptionParser::ParseError, JSON::ParserError, Errno::ENOENT, KeyError => e
+    rescue Error, OptionParser::ParseError, JSON::ParserError, Errno::ENOENT, KeyError, Date::Error => e
       warn "Error: #{e.message}"
       exit 1
     end

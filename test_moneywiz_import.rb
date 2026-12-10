@@ -16,7 +16,7 @@ class MoneyWizImportTest < Minitest::Test
   end
 
   def setup
-    @config = { "accounts" => { "GEL" => "Solo ლ" }, "match_days" => 5, "review_days" => 10, "verification_seconds" => 0 }
+    @config = { "accounts" => { "GEL" => "Solo ლ" }, "match_days" => 5, "verification_seconds" => 0 }
     @account = { "pk" => 1, "gid" => "account-1", "name" => "Solo ლ", "currency" => "GEL", "archived" => false }
   end
 
@@ -135,10 +135,12 @@ class MoneyWizImportTest < Minitest::Test
     assert entries.all? { |e| e["status"] == "review" }
   end
 
-  def test_near_amount_alone_is_new_but_a_matching_title_still_needs_review
+  def test_another_amount_is_new_even_when_the_title_names_the_merchant
     assert_equal "new", plan([bank(amount: -1560)], [transaction(amount: -1620, description: "Taxi")]).first["status"]
-    assert_equal "review", plan([bank(amount: -1560)], [transaction(amount: -1620, description: "Shop lunch")]).first["status"]
-    assert_equal "review", plan([bank(amount: -1560)], [transaction(amount: -1620, payee: "SHOP")]).first["status"]
+    titled = plan([bank(amount: -1560)], [transaction(amount: -1620, description: "Shop lunch")]).first
+    assert_equal "new", titled["status"]
+    assert_empty titled["candidates"]
+    assert_equal "new", plan([bank(amount: -1560)], [transaction(amount: -1620, payee: "SHOP")]).first["status"]
   end
 
   def test_aggregated_bank_rows_are_not_new
@@ -300,11 +302,6 @@ class MoneyWizImportTest < Minitest::Test
     entries = plan([bank(id: "bank2")], [transaction(id: "t1")], ledger: { "other" => { "status" => "matched", "gid" => "t1" } })
     assert_equal "new", entries.first["status"]
     assert_empty entries.first["candidates"]
-    # Near amount and merchant title of a claimed row do not trigger review either.
-    entries = plan([bank(id: "bank2", amount: -1050, merchant: "Shop, Tbilisi")], [transaction(id: "t1", description: "Shop")], ledger: { "other" => { "status" => "imported", "gid" => "t1" } })
-    assert_equal "new", entries.first["status"]
-    # An unclaimed transaction titled with the merchant still flags a possible duplicate.
-    assert_equal "review", plan([bank(id: "bank2", amount: -1050)], [transaction(id: "t1", description: "Shop")]).first["status"]
     # A transaction exact-matched to another bank row in this same run is spoken for
     # too, even though the ledger learns about it only after apply.
     entries = plan([bank(id: "bank1"), bank(id: "bank2", amount: -1050)], [transaction(id: "t1", description: "Shop")])
@@ -404,7 +401,7 @@ class MoneyWizImportTest < Minitest::Test
     Dir.mktmpdir do |dir|
       downloads, docs, imports = File.join(dir, "Downloads"), File.join(dir, "Documents"), File.join(dir, "imports")
       [downloads, docs, imports].each { |d| FileUtils.mkdir_p(d) }
-      auto = ->(answers) { $stdin = StringIO.new(answers); capture_io { @result = M::CLI.auto(downloads: downloads, imports: imports, search: [docs]) }.first }
+      auto = ->(answers) { $stdin = StringIO.new(answers); capture_io { @result = M::CLI.auto(downloads: downloads, imports: imports, search: [docs], ibank: File.join(dir, "ibank")) }.first }
       assert_raises(M::Error) { auto.call("y\n") }
       report = File.join(downloads, "Report-2026-09-26.xlsx")
       File.write(report, "statement")
@@ -482,6 +479,108 @@ class MoneyWizImportTest < Minitest::Test
     assert transfers.all? { |e| e["payee"] == e["kind"] }, "non-purchases are titled by their bank row type"
     assert transfers.any? { |e| e["kind"].end_with?("Transfer") && e["counterparty"] }
     assert both.any? { |e| e["bank_payment_code"] }
+  end
+
+  def ibank_row(entry_id, amount:, nomination:, account: "501", status: "P", **extra)
+    { "entryId" => entry_id, "accountKey" => account, "status" => status, "ccy" => "GEL", "amount" => (-BigDecimal(amount)).to_s("F"),
+      "oppositeAmount" => amount, "operationDate" => "2026-12-05T00:00:00", "postDate" => "2026-12-07T00:00:00",
+      "nomination" => " #{nomination}", "operationTitle" => "Title" }.merge(extra.transform_keys(&:to_s))
+  end
+
+  def ibank_file(dir, rows, name: "statements-2026-12-10.json")
+    File.join(dir, name).tap do |path|
+      File.write(path, JSON.generate("type" => "bog-ibank-statements", "version" => 1, "accounts" => [{ "key" => "777", "name" => "Contract", "currency" => "GEL" }], "rows" => rows))
+    end
+  end
+
+  def test_ibank_download_uses_bank_entry_ids_and_includes_unposted_operations
+    Dir.mktmpdir do |dir|
+      card = "Payment - Amount: GEL29.70; Merchant: nikora, Tbilisi, 43, shartava st; MCC:5411; Date: 04/12/2026 21:26; Card No: ****0952"
+      path = ibank_file(dir, [
+        ibank_row("101", amount: "-29.7", nomination: card),
+        ibank_row("102", amount: "-29.7", nomination: card),
+        ibank_row("103", amount: "-51.31", nomination: "Payment - Amount GEL51.31; Payment, 05/12/2026 , payment service, TELMICO, payment code - 2112", operationTitle: "TELMICO"),
+        ibank_row("104", amount: "100.0", nomination: "Incoming Transfer - Amount: GEL100.00; Sender: Someone; Account: X", account: "777"),
+        ibank_row("105", amount: "-5", nomination: card, status: "A")
+      ])
+      statement = M::IbankStatement.new(path)
+      first, second, utility, transfer, unposted = statement.transactions
+      assert_equal %w[bog-v2-101 bog-v2-102 bog-v2-103 bog-v2-104 bog-v2-105], statement.transactions.map { |t| t["id"] }
+      assert_equal [-500, "A"], unposted.values_at("cents", "bank_status")
+      assert_equal [-2970, "2026-12-04 21:26:00", "2026-12-07", "nikora", "Payment", "501"], first.values_at("cents", "occurred", "posted", "payee", "kind", "account_key")
+      assert_equal [1, 1], [first, second].map { |t| t["indistinguishable_count"] }, "equal purchases are told apart by entry ID"
+      assert_equal ["TELMICO", "2026-12-05 12:00:00", "2112"], utility.values_at("payee", "occurred", "bank_payment_code")
+      assert_equal [10_000, "Incoming Transfer", "Someone", "Contract GEL"], transfer.values_at("cents", "kind", "counterparty", "bank_account")
+
+      assert_equal 5, M::CLI.load_bank([path]).size
+      assert_raises(M::Error) { M::CLI.load_bank([path, File.join(dir, "Report-2026-12-10.xlsx")]) }
+      assert_raises(M::Error) { M::IbankStatement.new(ibank_file(dir, [ibank_row("101", amount: "-1", nomination: card)] * 2, name: "twice.json")) }
+      assert_raises(M::Error) { M::IbankStatement.new(File.join(dir, "missing-rows.json").tap { |p| File.write(p, "{}") }) }
+    end
+  end
+
+  def test_ibank_rows_are_mapped_by_bank_account_not_by_currency
+    @config["ibank_accounts"] = { "501" => "Solo ლ" }
+    mapped = bank(id: "bog-v2-1", account: nil, account_key: "501", bank_account: "Universe GEL")
+    other = bank(id: "bog-v2-2", account: nil, account_key: "777", bank_account: "Contract GEL", amount: -2000)
+    entries = plan([mapped, other], [transaction])
+    assert_equal ["existing", "Solo ლ"], entries[0].values_at("status", "account")
+    assert_equal ["review", nil], entries[1].values_at("status", "account")
+    assert_includes entries[1]["reason"], "Contract GEL (key 777)"
+    @config["ibank_accounts"]["777"] = "Missing account"
+    assert_raises(M::Error) { plan([mapped, other], [transaction]) }
+  end
+
+  def test_transfer_between_bank_accounts_of_one_moneywiz_account_is_skipped
+    @config["ibank_accounts"] = { "501" => "Solo ლ", "777" => "Solo ლ" }
+    leg = ->(id, key, amount, doc) { bank(id: id, account: nil, account_key: key, amount: amount, doc_key: doc, kind: "Outgoing Transfer", merchant: nil, payee: "Transfer") }
+    out, into = leg.call("bog-v2-1", "777", -5000, "d1"), leg.call("bog-v2-2", "501", 5000, "d1")
+    outside, purchase = leg.call("bog-v2-3", "501", -5000, "d2"), bank(id: "bog-v2-4", account: nil, account_key: "501", amount: -5000, doc_key: "d3")
+    entries = plan([out, into, outside, purchase], [transaction(amount: -5000)])
+    assert_equal %w[skip skip], entries.first(2).map { |e| e["status"] }
+    assert_includes entries[0]["reason"], "one MoneyWiz account"
+    assert_empty entries[0]["candidates"], "a skipped leg does not take a record another row may need"
+    refute_includes entries.last(2).map { |e| e["status"] }, "skip"
+    same_account = [leg.call("bog-v2-5", "501", -700, "d4"), leg.call("bog-v2-6", "501", 700, "d4")]
+    refute_includes plan(same_account, []).map { |e| e["status"] }, "skip", "a reversal on one bank account is not a transfer"
+  end
+
+  def test_ibank_marker_claims_its_record_like_a_statement_marker
+    marked = transaction(id: "app1", memo: "[bog-v2-900]")
+    assert_equal "new", plan([bank(id: "bog-v2-1")], [marked]).first["status"], "a record made for another operation is not a candidate"
+    assert_equal ["existing", "import marker"], plan([bank(id: "bog-v2-900")], [marked]).first.values_at("status", "reason")
+  end
+
+  def test_auto_takes_the_newest_of_statement_and_ibank_download_and_fetch_script_overlaps
+    Dir.mktmpdir do |dir|
+      downloads, ibank, imports = File.join(dir, "Downloads"), File.join(dir, "ibank"), File.join(dir, "imports")
+      [downloads, ibank, imports].each { |d| FileUtils.mkdir_p(d) }
+      assert_raises(M::Error) { M::CLI.fetch_script(nil, directory: ibank) }
+      report = File.join(downloads, "Report-2026-11-27.xlsx")
+      File.write(report, "statement")
+      older, newer = ibank_file(ibank, [], name: "statements-2026-12-01.json"), ibank_file(ibank, [], name: "statements-2026-12-10.json")
+      File.write(File.join(ibank, "fetch.js"), "ignored")
+      assert_equal newer, M::CLI.latest_ibank(ibank)
+      auto = ->(answers) { $stdin = StringIO.new(answers); capture_io { @result = M::CLI.auto(downloads: downloads, imports: imports, search: [], ibank: ibank) } }
+      File.utime(Time.now, Time.now - 60, report)
+      auto.call("y\n")
+      assert_equal ["import", [newer]], @result
+      File.utime(Time.now, Time.now + 60, report)
+      auto.call("y\n")
+      assert_equal ["import", [report]], @result
+
+      script, output = M::CLI.fetch_script(nil, directory: ibank, today: Date.new(2026, 12, 20))
+      assert_equal File.join(ibank, "statements-2026-12-20.json"), output
+      source = File.read(script)
+      assert_includes source, 'FROM = "2026-12-03"'
+      assert_includes source, 'TO = "2026-12-20"'
+      refute_includes source, "__"
+      assert_includes File.read(M::CLI.fetch_script("2026-12-15", directory: ibank, today: Date.new(2026, 12, 20)).first), 'FROM = "2026-12-15"'
+      assert_raises(M::Error) { M::CLI.fetch_script("2026-12-21", directory: ibank, today: Date.new(2026, 12, 20)) }
+      assert_equal older, older.tap { File.delete(newer) }.then { M::CLI.latest_ibank(ibank) }
+    ensure
+      $stdin = STDIN
+    end
   end
 
   def with_fake_application(banks: [bank])

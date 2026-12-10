@@ -6,13 +6,18 @@
     "USD": "Solo $",
     "EUR": "Solo €"
   },
+  "ibank_accounts": {
+    "11604556543": "Solo ლ",
+    "11604556542": "Solo $",
+    "11604556544": "Solo €",
+    "11605402985": "Solo $"
+  },
   "payees": {
     "bolt taxi": "Bolt Taxi",
     "ce la vi": "ce la vi",
     "dunkin'": "Dunkin'"
   },
   "match_days": 5,
-  "review_days": 10,
   "verification_seconds": 60,
   "app_process": "MoneyWiz"
 }

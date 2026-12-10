@@ -23,6 +23,9 @@ import ledger, then opens a static HTML review page. It shows **every record**, 
 filters for **New**, **Need review**, **Matched**, **Skipped**, and **Decisions**.
 Starting an import does not create transactions in MoneyWiz.
 
+A download from the internet bank works in place of the XLSX. See
+[Download from the internet bank](#download-from-the-internet-bank).
+
 All Ruby files are executable and load their Gemfile automatically. On this Mac,
 links in `~/.local/bin` allow the bare commands below from any directory. Inside
 this folder, `./moneywiz_import.rb` also works. No `bundle exec ruby` is needed.
@@ -84,10 +87,14 @@ no data is uploaded, and no remote JavaScript, fonts, or other assets are loaded
 
 Click the summary filters, search by merchant/description/amount/date, filter by
 account, or change the sort order. Records are paginated; all records remain in the
-plan. Click **Review** on a row to see its original description and existing
-MoneyWiz candidates.
+plan.
 
-Choose an action and click **Save decision** in the transaction panel:
+Each row has its own controls. The **Category** list sets the category. The
+**Decision** buttons choose New, Skip or Defer, and the pressed button undoes its
+own decision. The page saves every choice at once. Click anywhere else in a row to
+open a pop-up with the original description and the existing MoneyWiz candidates.
+**Match…** opens the same pop-up, where a match is saved when you pick its MoneyWiz
+entry. The actions:
 
 | Action | Meaning |
 | --- | --- |
@@ -129,7 +136,7 @@ skip, or unresolved dispatch reservation. A fresh import checks that history aga
 Transfers, FX, and other non-purchase rows are proposed as **New** like purchases,
 but they are created uncategorized and titled with the bank row type: `Incoming
 Transfer`, `Outgoing Transfer`, or `FX`. The sign of the amount decides expense or
-income. The counterparty name from the statement is shown in the record panel.
+income. The counterparty name from the statement is shown in the record pop-up.
 MoneyWiz transfers are not created automatically: convert those records into
 transfers, or recategorize them, in the app afterwards. Skip a row when it is
 already covered by an existing entry. A record whose title contains "transfer" is
@@ -215,13 +222,61 @@ statement again or a wider overlapping range; you do not need to edit the XLSX.
 Do not carry an old UI decisions file into a different statement: exports are
 bound to their source-file hashes and will be rejected for different inputs.
 
+## Download from the internet bank
+
+The internet bank at `https://ibank.bog.ge` lists every operation of every account
+with the bank's own entry ID. The XLSX statement has no such ID and covers one
+account. `ibank_fetch.js` saves that list as JSON, and the importer reads the JSON
+the same way it reads a statement.
+
+1. Prepare the script:
+
+   ```sh
+   moneywiz_import fetch-script --from 2026-11-30
+   ```
+
+   The command writes `private/ibank/fetch.js` and prints the path for the result,
+   `private/ibank/statements-YYYY-MM-DD.json`, named by today's date. Without
+   `--from`, the download starts 7 days before the previous one ended.
+2. Sign in at `https://ibank.bog.ge` yourself. The script needs no password or
+   code. The bank ends an idle session after about 10 minutes.
+3. Run `private/ibank/fetch.js` in that tab and save what it returns to the printed
+   path. With Claude Code and the Chrome DevTools MCP server, that is one
+   `evaluate_script` call with `sourcePath` set to the script and `filePath` set to
+   the result. The script sends the GET requests the Operations page sends, 100
+   operations per request, and stops with "sign in" when the session has ended.
+4. Run `moneywiz_import`. It takes the newer of the latest XLSX in `~/Downloads` and
+   the latest download in `private/ibank`. `moneywiz_import import FILE.json` names
+   the file yourself.
+
+How a download differs from a statement:
+
+- Each row's ID is `bog-v2-` plus the bank's entry ID, so two equal purchases at one
+  merchant are separate rows and never "indistinguishable".
+- Operations the bank has not posted yet have status `A` in the download. The
+  importer includes them like posted ones. The default range overlaps the previous
+  download, so each of them is seen again after the bank posts it.
+- `ibank_accounts` in `config.json` maps the bank's sub-account key to a MoneyWiz
+  account. Each currency of the multi-currency account has its own key. The keys
+  and their names are in the `accounts` list at the top of every download. A row
+  from a key that is not mapped goes to Need review with the key in its reason.
+- Several keys can map to one MoneyWiz account. A transfer between two such bank
+  accounts changes nothing in MoneyWiz, so both of its legs are marked Skipped.
+  The importer recognizes the legs by their shared document key (`docKey`).
+- A payment without a card merchant, such as a utility bill, is titled with the
+  bank's name for it, for example `TELMICO`. A statement row has only `Payment`.
+- A statement row and a download row of the same operation have different IDs.
+  Start the first download after the last day you imported from XLSX. Do not pass
+  XLSX and JSON files to one import. The importer rejects the mix.
+
 ## Full command list
 
 | Command | What it does | App changes? |
 | --- | --- | --- |
-| `moneywiz_import` | Finds the newest `Report-YYYY-MM-DD.xlsx` in `~/Downloads`; asks before importing it, or before applying its plan once a decisions file for that plan exists. | Only after you confirm apply |
-| `moneywiz_import import FILE.xlsx [MORE.xlsx …]` | Fresh comparison; saves a separate run under `private/imports/` and opens its HTML page. | No |
-| `moneywiz_import plan FILE.xlsx [MORE.xlsx …]` | Same comparison; writes `private/plan.json`, `.csv`, `.html` by default without opening a browser. | No |
+| `moneywiz_import` | Finds the newest `Report-YYYY-MM-DD.xlsx` in `~/Downloads` or `statements-YYYY-MM-DD.json` in `private/ibank`, whichever was saved last; asks before importing it, or before applying its plan once a decisions file for that plan exists. | Only after you confirm apply |
+| `moneywiz_import import FILE [MORE …]` | Fresh comparison of XLSX statements or internet bank downloads; saves a separate run under `private/imports/` and opens its HTML page. | No |
+| `moneywiz_import plan FILE [MORE …]` | Same comparison; writes `private/plan.json`, `.csv`, `.html` by default without opening a browser. | No |
+| `moneywiz_import fetch-script [--from DATE]` | Writes `private/ibank/fetch.js`, the script that downloads operations from a signed-in internet bank tab. | No |
 | `moneywiz_import review [PLAN.json]` | Regenerates and opens HTML from a saved plan. No database access. Defaults to `private/plan.json`. | No |
 | `moneywiz_import apply PLAN.json [--decisions FILE.json]` | Rechecks a fresh backup with your decisions, creates the reviewed New entries via MoneyWiz URLs, verifies each save, and persists matches/skips. Reads `decisions.json` beside the plan by default. Requires an explicit plan path. | **Yes** |
 | `moneywiz_import resolve PLAN.json --decisions FILE.json` | Optional preview of the same recheck; writes `resolved.*` beside the input without creating anything. | No |
@@ -344,10 +399,10 @@ description: keys are the store name before the first comma in the bank's
 merchant field (case-insensitive, like merchant rules), values are the payee
 name, for example `"bolt taxi": "Bolt Taxi"`. MoneyWiz creates the payee if it
 does not exist; the record's description stays empty. All other merchants keep
-the merchant name as description and no payee. The record panel shows **Payee**
+the merchant name as description and no payee. The record pop-up shows **Payee**
 for affected rows. After changing mappings or payees, generate a new import.
-`apply` rejects a plan whose `database`, `timezone`, `accounts`, `match_days`,
-`review_days`, or `payees` differ from the current config. Operational keys may change at any time:
+`apply` rejects a plan whose `database`, `timezone`, `accounts`, `ibank_accounts`,
+`match_days`, or `payees` differ from the current config. Operational keys may change at any time:
 `verification_seconds` (default 60) is how long apply waits for each save to show
 up in a fresh backup; `app_process` (default none, set to `MoneyWiz`) names the
 process that must be running before apply sends anything; `keep_backups`
@@ -378,10 +433,10 @@ beside links for the two test scripts; if you move the project, update those lin
 - Account, currency, signed amount, and purchase/posting dates drive matching.
   Reciprocal closest exact-amount matches within five days can match completely
   different titles; this is a heuristic, not proof of identity. Ties remain review.
-- Competing matches, possible combined/split entries, and entries up to ten days
-  apart whose title names the merchant are flagged instead of automatically
-  imported. A nearby entry with a merely similar amount is not a candidate: card
-  statements carry exact amounts, so such an entry is a different purchase.
+- Competing matches and possible combined/split entries are flagged instead of
+  automatically imported. An entry with another amount is never a candidate, even
+  when its title names the merchant. Card statements carry exact amounts, so such
+  an entry is a different purchase.
 - Category precedence: your explicit per-row choice, then an "always" merchant
   rule from the ledger or the decisions file, then a category learned from at
   least three unambiguous exact matches of the merchant that all agree. Otherwise
@@ -419,6 +474,9 @@ snapshot cannot lock MoneyWiz against another writer between checks.
 
 - `private/ledger.json`: durable importer history, including merchant category
   rules and declined suggestions. Keep this across all runs.
+- `private/ibank/`: downloads from the internet bank and the prepared `fetch.js`.
+  A download holds operations, account names and sub-account keys. It holds no
+  balances, cookies or tokens.
 - `private/backups/`: consistent SQLite backups including committed WAL data.
   The live connection is read-only and only used for backup; reconciliation SELECTs
   run on copies. Only the newest `keep_backups` pre-import backups are retained
