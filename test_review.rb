@@ -46,6 +46,15 @@ class ReviewTest < Minitest::Test
     @browser.at_css(selector).click
   end
 
+  def close_record
+    @browser.execute("document.getElementById('record-dialog').close()")
+  end
+
+  def open_record(id)
+    close_record
+    click(%(tr[data-id="#{id}"] td.date))
+  end
+
   def action(value)
     @browser.execute("document.getElementById('decision-action').value=#{JSON.generate(value)}; document.getElementById('decision-action').dispatchEvent(new Event('change'))")
   end
@@ -63,9 +72,8 @@ class ReviewTest < Minitest::Test
   end
 
   def test_defer_restores_from_localstorage_and_round_trips_to_ruby
-    click('tr[data-id="new-1"] button')
+    open_record("new-1")
     action("defer")
-    click("#save-decision")
     assert_equal "review", evaluate("status(plan.entries[0])")
     @browser.refresh
     assert_equal "defer", evaluate("decisions['new-1'].action")
@@ -79,31 +87,48 @@ class ReviewTest < Minitest::Test
   end
 
   def test_match_and_uncategorized_new_decisions
-    click('tr[data-id="review-1"] button')
+    open_record("review-1")
+    assert_equal true, evaluate("document.getElementById('record-dialog').open"), "the whole row opens the pop-up"
+    assert_equal 0, evaluate("[...document.querySelectorAll('#rows button')].filter(b=>b.textContent==='Review').length")
     action("match")
-    evaluate("document.getElementById('decision-match').value='app-1'")
-    click("#save-decision")
+    assert_nil evaluate("decisions['review-1']"), "a match waits for its entry"
+    assert_nil @browser.at_css("#save-decision")
+    @browser.execute("const m=document.getElementById('decision-match'); m.value='app-1'; m.dispatchEvent(new Event('change',{bubbles:true}))")
     assert_equal({ "action" => "match", "gid" => "app-1" }, evaluate("decisions['review-1']"))
     action("new")
-    click("#save-decision")
     assert_equal({ "action" => "new" }, evaluate("decisions['review-1']"))
   end
 
+  def test_category_and_decision_are_set_in_the_row_without_the_pop_up
+    @browser.execute(%q{const s=document.querySelector('tr[data-id="new-1"] td.cat select'); s.value='Cafe'; s.dispatchEvent(new Event('change'))})
+    assert_equal "Cafe", evaluate("overrides['new-1']")
+    click("#rule-later")
+    click('tr[data-id="new-1"] [data-decide="defer"]')
+    assert_equal({ "action" => "defer" }, evaluate("decisions['new-1']"))
+    assert_equal "review", evaluate("status(plan.entries[0])")
+    click('tr[data-id="new-1"] [data-decide="defer"]')
+    assert_nil evaluate("decisions['new-1']"), "the pressed button undoes its decision"
+    assert_equal false, evaluate("document.getElementById('record-dialog').open")
+    assert_nil @browser.at_css('tr[data-id="locked-1"] [data-decide]'), "a tracked record has no controls"
+    click('tr[data-id="review-1"] [data-decide="match"]')
+    assert_equal true, evaluate("document.getElementById('record-dialog').open"), "a match needs the candidates in the pop-up"
+    click("#record-close")
+    assert_equal false, evaluate("document.getElementById('record-dialog').open")
+  end
+
   def test_locked_records_have_no_editor_and_non_purchase_saves_as_plain_new
-    click('tr[data-id="locked-1"] button')
+    open_record("locked-1")
     assert_nil @browser.at_css("#decision-action")
-    click('tr[data-id="fx-1"] button')
+    open_record("fx-1")
     action("new")
     assert_includes @browser.at_css("#inspector").text, "titled “FX”"
-    click("#save-decision")
     assert_equal({ "action" => "new" }, evaluate("decisions['fx-1']"))
   end
 
   def test_download_exports_file_and_does_not_execute_commands
     @browser.downloads.set_behavior(save_path: @dir)
-    click('tr[data-id="new-1"] button')
-    action("skip")
-    click("#save-decision")
+    click('tr[data-id="new-1"] [data-decide="skip"]')
+    assert_equal false, evaluate("document.getElementById('record-dialog').open"), "a decision in the row does not open the pop-up"
     click("#download-top")
     path = File.join(@dir, "decisions.json")
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
@@ -131,9 +156,8 @@ class ReviewTest < Minitest::Test
 
   def test_save_picker_cancellation_keeps_dirty_state
     evaluate("window.showSaveFilePicker=async()=>{throw new DOMException('Cancelled','AbortError')}")
-    click('tr[data-id="new-1"] button')
+    open_record("new-1")
     action("defer")
-    click("#save-decision")
     click("#save-top")
     assert_equal true, evaluate("dirty()")
     assert_equal false, evaluate("document.getElementById('export-dialog').open")
@@ -141,7 +165,7 @@ class ReviewTest < Minitest::Test
 
   def test_undo_from_resolved_plan_uses_original_status
     @browser.execute("plan.decisions['new-1']={action:'skip'}; plan.entries[0].status='skip'; decisions['new-1']={action:'skip'}; render()")
-    click('tr[data-id="new-1"] button')
+    open_record("new-1")
     evaluate("document.querySelectorAll('#inspector button').forEach(b=>{if(b.textContent==='Undo decision')b.click()})")
     assert_equal "new", evaluate("status(plan.entries[0])")
     assert_nil evaluate("decisions['new-1']")
@@ -186,7 +210,7 @@ class ReviewTest < Minitest::Test
   end
 
   def test_category_choice_asks_once_per_merchant_and_keeps_yes_and_no_answers
-    click('tr[data-id="new-1"] button')
+    open_record("new-1")
     set_select("entry-category", "Groceries")
     assert_equal "Groceries", evaluate("overrides['new-1']")
     assert_equal true, evaluate("document.getElementById('rule-dialog').open")
@@ -195,7 +219,8 @@ class ReviewTest < Minitest::Test
     click("#rule-save")
     assert_equal({ "category" => "Groceries", "always" => true }, evaluate("rules['nikora']"))
     assert_equal({ "category" => "Groceries", "source" => "rule" }, evaluate("categoryOf(plan.entries[1])"), "same merchant, different spacing/case")
-    assert_includes @browser.at_css('tr[data-id="review-1"]').text, "Groceries · merchant rule"
+    assert_equal "Groceries", evaluate(%q{document.querySelector('tr[data-id="review-1"] td.cat select').value})
+    assert_includes @browser.at_css('tr[data-id="review-1"] td.cat').text, "merchant rule"
     assert_nil @browser.at_css('tr[data-id="review-1"] .nocat'), "a categorized row carries no mark"
     assert_equal "Uncategorized", @browser.at_css('tr[data-id="locked-1"] .nocat')&.text, "an importable row without a category is marked"
     assert_nil @browser.at_css('tr[data-id="existing-1"] .nocat'), "matched rows are not imported, so no mark"
@@ -233,7 +258,8 @@ class ReviewTest < Minitest::Test
   def test_bulk_set_category_and_ask_later_saves_no_rule
     click('tr[data-id="review-1"] input[type=checkbox]')
     click('tr[data-id="fx-1"] input[type=checkbox]')
-    click('tr[data-id="locked-1"] button')
+    open_record("locked-1")
+    close_record
     set_select("bulk-category", "Cafe")
     click('[data-bulk="category"]')
     assert_equal({ "review-1" => "Cafe", "fx-1" => "Cafe" }, evaluate("overrides"))
@@ -242,10 +268,10 @@ class ReviewTest < Minitest::Test
     assert_equal({}, evaluate("rules"))
     assert_equal true, evaluate("dirty()")
     assert_equal "Cafe", evaluate("categoryOf(plan.entries[1]).category")
-    assert_includes @browser.at_css('tr[data-id="fx-1"]').text, "Cafe · chosen"
-    click('tr[data-id="review-1"] button')
+    assert_equal "Cafe", evaluate(%q{document.querySelector('tr[data-id="fx-1"] td.cat select').value})
+    assert_includes @browser.at_css('tr[data-id="fx-1"] td.cat').text, "chosen"
+    open_record("review-1")
     action("new")
-    click("#save-decision")
     assert_equal({ "action" => "new" }, evaluate("decisions['review-1']"))
     assert_equal [], evaluate("validationErrors()")
   end
