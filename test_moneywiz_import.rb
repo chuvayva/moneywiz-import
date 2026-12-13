@@ -119,9 +119,8 @@ class MoneyWizImportTest < Minitest::Test
   end
 
   def test_account_currency_and_sign_are_not_interchangeable
-    [transaction(account: "Cash"), transaction(currency: "USD"), transaction(amount: 1000)].each do |t|
-      assert_equal "new", plan([bank], [t]).first["status"]
-    end
+    assert_equal %w[review new new], [transaction(account: "Cash"), transaction(currency: "USD"), transaction(amount: 1000)].map { |t| plan([bank], [t]).first["status"] },
+                 "another account of the same currency is a lookalike, never a match"
   end
 
   def test_nearest_repeated_amounts_match_one_to_one
@@ -267,9 +266,11 @@ class MoneyWizImportTest < Minitest::Test
     entries = plan([bank(id: first), bank(id: second, amount: -2500)], [transaction(memo: "[#{first}]"), copy])
     assert_equal %w[existing existing], entries.map { |e| e["status"] }
     assert_equal %w[app1 copy], entries.map { |e| e["match_gid"] }
-    # A marker whose row is absent from this statement still shields its record.
+    # A marker whose row is absent from this statement keeps its record from a
+    # match, but not from the last lookalike check.
     foreign = plan([bank(id: second, amount: -2500)], [transaction(id: "copy", amount: -2500, memo: "[#{first}]")]).first
-    assert_equal "new", foreign["status"]
+    assert_equal "review", foreign["status"]
+    refute foreign.key?("match_gid")
   end
 
   def test_identical_rows_never_silently_collapse
@@ -299,9 +300,10 @@ class MoneyWizImportTest < Minitest::Test
     assert_equal %w[existing new], entries.map { |e| e["status"] }
     assert_equal "import marker", entries.first["reason"]
     # Same through the ledger without a marker (older manual match).
+    # The lookalike check still shows it, for review rather than a match.
     entries = plan([bank(id: "bank2")], [transaction(id: "t1")], ledger: { "other" => { "status" => "matched", "gid" => "t1" } })
-    assert_equal "new", entries.first["status"]
-    assert_empty entries.first["candidates"]
+    assert_equal "review", entries.first["status"]
+    refute entries.first.key?("match_gid")
     # A transaction exact-matched to another bank row in this same run is spoken for
     # too, even though the ledger learns about it only after apply.
     entries = plan([bank(id: "bank1"), bank(id: "bank2", amount: -1050)], [transaction(id: "t1", description: "Shop")])
@@ -493,6 +495,24 @@ class MoneyWizImportTest < Minitest::Test
     end
   end
 
+  def test_deposit_interest_is_titled_by_the_deposit_and_gets_the_interest_category
+    Dir.mktmpdir do |dir|
+      interest = ibank_row("10", amount: "449.09", nomination: "Income - Amount GEL449.09; Interest payment", operationTitle: "My Deposit",
+                           entryGroupDValue: "text.entry.group.name.Interest.Accrue")
+      row = M::IbankStatement.new(ibank_file(dir, [interest])).transactions.first
+      assert_equal ["Interest", "My Deposit", "My Deposit", 44909], row.values_at("kind", "payee", "merchant", "cents")
+      @config = @config.merge("interest_category" => "Groceries", "ibank_accounts" => { "501" => "Solo ლ" })
+      entry = plan([row], []).first
+      assert_equal ["new", "Groceries", "config"], entry.values_at("status", "category", "category_source")
+      assert_includes M.url(entry), "description=My%20Deposit"
+      assert_includes M.url(entry), "moneywiz://income?"
+      ruled = plan([row], [], rules: { "my deposit" => { "category" => "Cafe", "always" => true } }).first
+      assert_equal %w[Cafe rule], ruled.values_at("category", "category_source")
+      existing = plan([row], [transaction(amount: 44909, date: row["occurred"][0, 10], description: "My Deposit", category: "Groceries")]).first
+      assert_equal "existing", existing["status"]
+    end
+  end
+
   def test_ibank_download_uses_bank_entry_ids_and_includes_unposted_operations
     Dir.mktmpdir do |dir|
       card = "Payment - Amount: GEL29.70; Merchant: nikora, Tbilisi, 43, shartava st; MCC:5411; Date: 04/12/2026 21:26; Card No: ****0952"
@@ -547,7 +567,7 @@ class MoneyWizImportTest < Minitest::Test
 
   def test_ibank_marker_claims_its_record_like_a_statement_marker
     marked = transaction(id: "app1", memo: "[bog-v2-900]")
-    assert_equal "new", plan([bank(id: "bog-v2-1")], [marked]).first["status"], "a record made for another operation is not a candidate"
+    assert_equal "review", plan([bank(id: "bog-v2-1")], [marked]).first["status"], "a record made for another operation is no match, only a lookalike"
     assert_equal ["existing", "import marker"], plan([bank(id: "bog-v2-900")], [marked]).first.values_at("status", "reason")
   end
 
@@ -555,7 +575,8 @@ class MoneyWizImportTest < Minitest::Test
     Dir.mktmpdir do |dir|
       downloads, ibank, imports = File.join(dir, "Downloads"), File.join(dir, "ibank"), File.join(dir, "imports")
       [downloads, ibank, imports].each { |d| FileUtils.mkdir_p(d) }
-      assert_raises(M::Error) { M::CLI.fetch_script(nil, directory: ibank) }
+      first = File.read(M::CLI.fetch_script(nil, directory: ibank).first)
+      assert_includes first, '.test("__FROM__")', "with no earlier download the script picks its own 30 days"
       report = File.join(downloads, "Report-2026-11-27.xlsx")
       File.write(report, "statement")
       older, newer = ibank_file(ibank, [], name: "statements-2026-12-01.json"), ibank_file(ibank, [], name: "statements-2026-12-10.json")
@@ -572,13 +593,12 @@ class MoneyWizImportTest < Minitest::Test
       script, output = M::CLI.fetch_script(nil, directory: ibank, today: Date.new(2026, 12, 20))
       assert_equal File.join(ibank, "statements-2026-12-20.json"), output
       source = File.read(script)
-      assert_includes source, 'FROM = "2026-11-26"'
-      assert_includes source, 'TO = "2026-12-20"'
+      assert_includes source, '? "2026-11-26" :'
       refute_includes source, "__"
-      assert_includes File.read(M::CLI.fetch_script("2026-12-15", directory: ibank, today: Date.new(2026, 12, 20)).first), 'FROM = "2026-12-15"'
+      assert_includes File.read(M::CLI.fetch_script("2026-12-15", directory: ibank, today: Date.new(2026, 12, 20)).first), '? "2026-12-15" :'
       assert_raises(M::Error) { M::CLI.fetch_script("2026-12-21", directory: ibank, today: Date.new(2026, 12, 20)) }
       ibank_file(ibank, [ibank_row("1", amount: "-5", nomination: "Payment - old hold", status: "F", operationDate: "2026-11-20T00:00:00")], name: "statements-2026-12-10.json")
-      assert_includes File.read(M::CLI.fetch_script(nil, directory: ibank, today: Date.new(2026, 12, 20)).first), 'FROM = "2026-11-20"'
+      assert_includes File.read(M::CLI.fetch_script(nil, directory: ibank, today: Date.new(2026, 12, 20)).first), '? "2026-11-20" :'
       assert_equal older, older.tap { File.delete(newer) }.then { M::CLI.latest_ibank(ibank) }
     ensure
       $stdin = STDIN
@@ -602,12 +622,56 @@ class MoneyWizImportTest < Minitest::Test
   def test_unposted_rows_the_bank_no_longer_lists_are_reported_within_the_download_range
     reference = FakeReference.new([@account], [transaction], {})
     ledger = { "bog-v2-1" => { "status" => "imported", "gid" => "app1", "unposted" => { "date" => "2026-09-03" } },
-               "bog-v2-2" => { "status" => "imported", "gid" => "app1", "unposted" => { "date" => "2026-08-20" } },
-               "bog-v2-3" => { "status" => "imported", "gid" => "app1", "unposted" => { "date" => "2026-09-01" } },
-               "bog-v2-4" => { "status" => "imported", "gid" => "app1" } }
+               "bog-v2-2" => { "status" => "imported", "gid" => "app2", "unposted" => { "date" => "2026-08-20" } },
+               "bog-v2-3" => { "status" => "imported", "gid" => "app3", "unposted" => { "date" => "2026-09-01" } },
+               "bog-v2-4" => { "status" => "imported", "gid" => "app4" } }
     gone = M::CLI.unposted_gone([bank(id: "bog-v2-3"), bank(id: "bog-v2-9", date: "2026-09-05")], ledger, reference)
     assert_equal [["bog-v2-1", "2026-09-03", "Groceries"]], gone.map { |g| [g["id"], g["date"], g.dig("moneywiz", "description")] }
     assert_empty M::CLI.unposted_gone([bank], ledger, reference)
+  end
+
+  def test_a_new_row_with_a_record_of_the_same_day_amount_and_category_goes_to_review
+    stranger = "bog-v1-#{'d' * 64}-1"
+    hidden = transaction(id: "hidden", memo: "[#{stranger}]")
+    entry = plan([bank(id: "bog-v2-1")], [hidden]).first
+    assert_equal %w[review hidden], [entry["status"], entry["candidates"].map { |t| t["gid"] }.join]
+    assert_includes entry["reason"], "same day and amount"
+    other_category = plan([bank(id: "bog-v2-1")], [hidden], categories: { "bog-v2-1" => "Cafe" }).first
+    assert_equal "new", other_category["status"]
+    same_category = plan([bank(id: "bog-v2-1")], [hidden], categories: { "bog-v2-1" => "Groceries" }).first
+    assert_includes same_category["reason"], "day, amount and category"
+    assert_equal "new", plan([bank(id: "bog-v2-1", date: "2026-09-03")], [hidden]).first["status"], "another day"
+  end
+
+  def test_a_copy_of_an_imported_record_is_a_candidate_although_it_carries_the_original_marker
+    original = "bog-v1-#{'c' * 64}-1"
+    copy = transaction(id: "copy", amount: -4339, date: "2026-11-27", memo: "[#{original}]")
+    source = transaction(id: "source", amount: -6676, date: "2026-11-25", memo: "[#{original}]")
+    row = bank(id: "bog-v2-1", amount: -4339, date: "2026-11-27")
+    entry = plan([row], [copy, source], ledger: { original => { "status" => "imported", "gid" => "source" } }).first
+    assert_equal %w[existing copy], entry.values_at("status", "match_gid")
+    assert_equal "review", plan([row], [copy, source]).first["status"], "without the ledger only the lookalike check finds the copy"
+    owned = plan([row], [copy], ledger: { original => { "status" => "imported", "gid" => "copy" } }).first
+    assert_equal "review", owned["status"], "a record the ledger gives to that row is no match, only a lookalike"
+    refute owned.key?("match_gid")
+  end
+
+  def test_an_operation_listed_again_under_a_new_id_matches_the_record_of_the_old_one
+    old = "bog-v2-100"
+    record = transaction(id: "app1", memo: "[#{old}]")
+    ledger = { old => { "status" => "imported", "gid" => "app1", "unposted" => { "date" => "2026-09-01" } } }
+    relisted = bank(id: "bog-v2-200", bank_status: "A")
+    entry = plan([relisted], [record], ledger: ledger).first
+    assert_equal %w[existing app1], entry.values_at("status", "match_gid")
+    assert_includes entry["reason"], old
+    reference = FakeReference.new([@account], [record], {})
+    assert_empty M::CLI.unposted_gone([relisted], ledger, reference, [entry]), "a record taken over by the new row is not reported as gone"
+    refute_empty M::CLI.unposted_gone([relisted], ledger, reference)
+    still_listed = plan([bank(id: old, bank_status: "A"), relisted], [record], ledger: ledger)
+    assert_equal [["existing", "app1"], ["new", nil]], still_listed.map { |e| e.values_at("status", "match_gid") }, "while the old ID is listed, its record stays its own"
+    after_apply = ledger.merge("bog-v2-200" => { "status" => "matched", "gid" => "app1" })
+    assert_empty M::CLI.unposted_gone([relisted], after_apply, reference)
+    assert_equal "existing", plan([relisted], [record], ledger: after_apply).first["status"]
   end
 
   def with_fake_application(banks: [bank])

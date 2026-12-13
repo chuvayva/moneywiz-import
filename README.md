@@ -229,29 +229,44 @@ with the bank's own entry ID. The XLSX statement has no such ID and covers one
 account. `ibank_fetch.js` saves that list as JSON, and the importer reads the JSON
 the same way it reads a statement.
 
-1. Prepare the script:
+```sh
+moneywiz_import download
+```
 
-   ```sh
-   moneywiz_import fetch-script --from 2026-11-30
-   ```
+The command finds the `https://ibank.bog.ge` tab in your everyday Google Chrome,
+or opens one, and waits up to 15 minutes. Sign in there yourself; the command
+never sees the password or the code. As soon as the bank lets you in, it downloads
+the operations to `private/ibank/statements-YYYY-MM-DD.json` and imports the file
+as `moneywiz_import import` does.
 
-   The command writes `private/ibank/fetch.js` and prints the path for the result,
-   `private/ibank/statements-YYYY-MM-DD.json`, named by today's date. Without
-   `--from`, the download starts 14 days before the previous one ended, or at the
-   earliest operation the previous download showed as unposted when that is
-   earlier. The bank lists some card payments only when it posts them, under the
-   purchase day, so a download that starts at the previous one's last day misses
-   them. Rows seen before are recognized by their entry ID.
-2. Sign in at `https://ibank.bog.ge` yourself. The script needs no password or
+It runs the script in that tab through AppleScript, so Chrome needs **View >
+Developer > Allow JavaScript from Apple Events** turned on once; the command says
+so when it is off. A separate Chrome profile driven through DevTools does not
+work: the bank's sign-in form stays empty there.
+
+The same by hand, in any Chrome where you are signed in to the bank:
+
+1. Sign in at `https://ibank.bog.ge` yourself. The script needs no password or
    code. The bank ends an idle session after about 10 minutes.
-3. Run `private/ibank/fetch.js` in that tab and save what it returns to the printed
-   path. With Claude Code and the Chrome DevTools MCP server, that is one
+2. Run `private/ibank/fetch.js` in that tab and save what it returns as
+   `private/ibank/statements-YYYY-MM-DD.json`, named by today's date. With Claude
+   Code and the Chrome DevTools MCP server, that is one
    `evaluate_script` call with `sourcePath` set to the script and `filePath` set to
    the result. The script sends the GET requests the Operations page sends, 100
    operations per request, and stops with "sign in" when the session has ended.
-4. Run `moneywiz_import`. It takes the newer of the latest XLSX in `~/Downloads` and
+3. Run `moneywiz_import`. It takes the newer of the latest XLSX in `~/Downloads` and
    the latest download in `private/ibank`. `moneywiz_import import FILE.json` names
    the file yourself.
+
+`private/ibank/fetch.js` is always ready: every `moneywiz_import` command rewrites
+it. The download ends on the day the script runs. It starts 14 days before the
+previous download ended, or at the earliest operation the previous download
+showed as unposted when that is earlier. The bank lists some card payments only
+when it posts them, under the purchase day, so a download that starts at the
+previous one's last day misses them. Rows seen before are recognized by their
+entry ID. With no earlier download it covers the last 30 days. To start on a
+chosen day, run `moneywiz_import fetch-script --from 2026-11-30` just before the
+download.
 
 How a download differs from a statement:
 
@@ -269,11 +284,14 @@ How a download differs from a statement:
   unposted · same date` when they agree. A notice above the table counts the moved
   rows, and its **Show** button lists them. The importer does not change the
   MoneyWiz record. Change its date in the app by hand. Amounts are not compared.
-- A marked row that the bank no longer lists, although the download reaches back
-  to its day, is named in the same notice and in the terminal. The bank dropped
-  the operation or posted it under another entry ID. In the second case the
-  operation appears as a New row with the same amount, and importing it would
-  duplicate the record.
+- The bank can list an unposted operation again under a new entry ID and drop the
+  old one: an `F` row came back as an `A` row with another ID and merchant text.
+  When a marked row is no longer listed, although the download reaches back to
+  its day, its MoneyWiz record is free again. A row with the same account, amount
+  and a near date then matches it as Existing, and its reason names the old ID.
+- A marked row that the bank no longer lists and that no row took over is named
+  in the same notice and in the terminal: the bank dropped the operation. Look at
+  its MoneyWiz record by hand.
 - `ibank_accounts` in `config.json` maps the bank's sub-account key to a MoneyWiz
   account. Each currency of the multi-currency account has its own key. The keys
   and their names are in the `accounts` list at the top of every download. A row
@@ -294,7 +312,8 @@ How a download differs from a statement:
 | `moneywiz_import` | Finds the newest `Report-YYYY-MM-DD.xlsx` in `~/Downloads` or `statements-YYYY-MM-DD.json` in `private/ibank`, whichever was saved last; asks before importing it, or before applying its plan once a decisions file for that plan exists. | Only after you confirm apply |
 | `moneywiz_import import FILE [MORE …]` | Fresh comparison of XLSX statements or internet bank downloads; saves a separate run under `private/imports/` and opens its HTML page. | No |
 | `moneywiz_import plan FILE [MORE …]` | Same comparison; writes `private/plan.json`, `.csv`, `.html` by default without opening a browser. | No |
-| `moneywiz_import fetch-script [--from DATE]` | Writes `private/ibank/fetch.js`, the script that downloads operations from a signed-in internet bank tab. | No |
+| `moneywiz_import download` | Waits until you sign in to the internet bank in Google Chrome, saves the operations to `private/ibank` and imports them. | No |
+| `moneywiz_import fetch-script --from DATE` | Makes `private/ibank/fetch.js` start on DATE. Every other command rewrites that script with the default start. | No |
 | `moneywiz_import review [PLAN.json]` | Regenerates and opens HTML from a saved plan. No database access. Defaults to `private/plan.json`. | No |
 | `moneywiz_import apply PLAN.json [--decisions FILE.json]` | Rechecks a fresh backup with your decisions, creates the reviewed New entries via MoneyWiz URLs, verifies each save, and persists matches/skips. Reads `decisions.json` beside the plan by default. Requires an explicit plan path. | **Yes** |
 | `moneywiz_import resolve PLAN.json --decisions FILE.json` | Optional preview of the same recheck; writes `resolved.*` beside the input without creating anything. | No |
@@ -473,6 +492,14 @@ beside links for the two test scripts; if you move the project, update those lin
   marker sits on several records, the single copy matching the row's account and
   amount wins; the ledger decides when no copy does. Transfers have no marker at
   all, so `private/ledger.json` is the only thing keeping them off the New list.
+- Before a row is called New, one last check looks at every MoneyWiz record,
+  markers and ledger notwithstanding: a record of the same currency, amount and
+  day (purchase or posting day), and of the row's category when it has one, sends
+  the row to Need review with that record among its candidates. Only records
+  matched by another row of the same plan are left out. This catches a known
+  purchase hidden by a memo copied in MoneyWiz or by a bank ID that changed.
+- A marker of a row outside the statement does not hide a record when the ledger
+  gives that row another record: the record is a copy made in MoneyWiz.
 - If bank amounts/descriptions change enough to alter a fingerprint, reconciliation
   still runs. Without true bank IDs, perfect automatic matching is not guaranteed.
 
@@ -492,7 +519,7 @@ snapshot cannot lock MoneyWiz against another writer between checks.
 
 - `private/ledger.json`: durable importer history, including merchant category
   rules and declined suggestions. Keep this across all runs.
-- `private/ibank/`: downloads from the internet bank and the prepared `fetch.js`.
+- `private/ibank/`: downloads from the internet bank and `fetch.js`, rewritten by every command.
   A download holds operations, account names and sub-account keys. It holds no
   balances, cookies or tokens.
 - `private/backups/`: consistent SQLite backups including committed WAL data.

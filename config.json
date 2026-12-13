@@ -10,8 +10,11 @@
     "11604556543": "Solo ლ",
     "11604556542": "Solo $",
     "11604556544": "Solo €",
-    "11605402985": "Solo $"
+    "11605402985": "Solo $",
+    "11798283376": "Solo Deposite",
+    "11798282410": "Solo Deposite"
   },
+  "interest_category": "Passive Income",
   "payees": {
     "bolt taxi": "Bolt Taxi",
     "ce la vi": "ce la vi",

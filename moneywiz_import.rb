@@ -113,6 +113,17 @@ module MoneyWizImport
     record["unposted"] = { "date" => entry["occurred"][0, 10] }
   end
 
+  # Ledger records of rows remembered as unposted that this download no longer
+  # lists although it reaches back to their day. The bank dropped the operation,
+  # or listed it again under another entry ID: an "F" row of 11 December came back
+  # two days later as an "A" row with a new ID.
+  def self.gone_unposted(bank, ledger)
+    first = bank.select { |b| b["id"].start_with?("bog-v2-") }.map { |b| b["occurred"][0, 10] }.min
+    return {} unless first
+    listed = bank.to_h { |b| [b["id"], true] }
+    ledger.select { |id, record| (date = record.dig("unposted", "date")) && date >= first && !listed[id] }
+  end
+
   # SQLite's online backup includes committed WAL pages. The source is read-only;
   # every SELECT used for reconciliation runs against the resulting copy.
   class Snapshot
@@ -286,6 +297,10 @@ module MoneyWizImport
         # merchant (utilities, mobile top-ups) is titled by the bank's own name for it.
         title = row["operationTitle"].to_s.strip
         payee = kind == "Payment" ? merchant&.split(",")&.first || counterparty || (title.empty? ? kind : title) : kind
+        # Interest paid on a deposit is titled by the deposit's name, "My Deposit".
+        if row["entryGroupDValue"] == "text.entry.group.name.Interest.Accrue" && !title.empty?
+          kind, merchant, payee = "Interest", title, title
+        end
         { "id" => "bog-v2-#{entry_id}", "currency" => row.fetch("ccy"), "cents" => cents,
           "posted" => posted, "occurred" => parsed.fetch("occurred"), "merchant" => merchant,
           "payee" => payee, "counterparty" => counterparty, "description" => description, "row" => index + 1,
@@ -375,6 +390,8 @@ module MoneyWizImport
       rule = @rules[Planner.merchant_key(b)]
       if @categories.key?(b["id"])
         [@categories[b["id"]], "decision"]
+      elsif b["kind"] == "Interest"
+        rule && rule["always"] && rule["category"] ? [rule["category"], "rule"] : [@config["interest_category"], ("config" if @config["interest_category"])]
       elsif b["kind"] != "Payment"
         [nil, nil] # transfers and FX stay uncategorized unless chosen per row
       elsif rule && rule["always"] && rule["category"]
@@ -406,15 +423,30 @@ module MoneyWizImport
     # by hand can carry someone else's marker. Such a copy stays a candidate
     # unless its marker fits it, or belongs to a row outside this statement;
     # otherwise the bank row it really covers would be proposed as new.
+    #
+    # The record of an unposted row that the bank no longer lists is free again,
+    # ledger and marker alike, so the row that replaced it under a new entry ID
+    # finds it. A marker of a row outside this statement does not hide a record
+    # when the ledger names another record as that row's: a copy made in MoneyWiz
+    # of an imported record (a 43.39 Nikora purchase copied from a 66.76 one).
     def pool
       @pool ||= begin
-        claimed = @ledger.values.filter_map { |r| r["gid"] if %w[matched imported].include?(r["status"]) }.to_h { |gid| [gid, true] }
+        claimed = @ledger.filter_map { |id, r| r["gid"] if %w[matched imported].include?(r["status"]) && !released.key?(id) }.to_h { |gid| [gid, true] }
         owners = @bank.to_h { |b| [b["id"], b] }
         @reference.transactions.reject do |t|
           next true if claimed[t["gid"]]
-          "#{t['description']} #{t['memo']}".scan(MARKER).flatten.any? { |id| !owners.key?(id) || marker_fits?(owners[id], t) }
+          "#{t['description']} #{t['memo']}".scan(MARKER).flatten.any? { |id| owners.key?(id) ? marker_fits?(owners[id], t) : !released.key?(id) && owns?(id, t) }
         end
       end
+    end
+
+    def released
+      @released ||= MoneyWizImport.gone_unposted(@bank, @ledger)
+    end
+
+    def owns?(id, t)
+      gid = @ledger.dig(id, "gid")
+      gid.nil? || gid == t["gid"]
     end
 
     # A record created by this importer stays editable in MoneyWiz. Converting one
@@ -538,12 +570,16 @@ module MoneyWizImport
           reason = b["account_key"] ? "bank account #{b['bank_account']} (key #{b['account_key']}) is not listed in ibank_accounts in config.json" : "missing account mapping"
           entry.merge("status" => "review", "reason" => reason)
         elsif selected[b["id"]]
-          entry.merge("status" => "existing", "reason" => "reciprocal exact amount/account and closest date", "match_gid" => selected[b["id"]]["gid"])
+          gid = selected[b["id"]]["gid"]
+          old = released.find { |_, r| r["gid"] == gid }&.first
+          reason = old ? "the bank lists this operation again under a new ID; its MoneyWiz record was imported for #{old}" : "reciprocal exact amount/account and closest date"
+          entry.merge("status" => "existing", "reason" => reason, "match_gid" => gid)
         else
           classify_unmatched(entry, taken)
         end
       end
       flag_aggregates(entries, taken)
+      flag_lookalikes(entries)
       entries.each { |entry| entry["base_status"] = entry["status"] }
       apply_decisions(entries)
       duplicates = entries.select { |e| e["match_gid"] }.group_by { |e| e["match_gid"] }.select { |_, es| es.size > 1 }
@@ -607,11 +643,31 @@ module MoneyWizImport
     # Card statements carry exact amounts, so an entry with a different amount is
     # another purchase, whatever its title. Only entries of exactly this amount
     # that could not be paired one to one keep the row on review.
+    # The last check before a row is called new: any MoneyWiz record of the same
+    # currency, amount and day (purchase or posting day), and of the row's
+    # category when it has one, sends it to review. Markers and the ledger do not
+    # hide records here, only matches made in this plan do: they are what let a
+    # copied memo or a re-issued bank ID turn a known purchase into a new one.
+    def flag_lookalikes(entries)
+      taken = entries.filter_map { |e| e["match_gid"] }.to_h { |gid| [gid, true] }
+      entries.each do |e|
+        next unless e["status"] == "new"
+        days = [e["occurred"][0, 10], e["posted"]].compact.uniq
+        same = @reference.transactions.select do |t|
+          !taken[t["gid"]] && t["currency"] == e["currency"] && t["cents"] == e["cents"] && days.include?(t["date"]) && (e["category"].nil? || t["category"] == e["category"])
+        end
+        next if same.empty?
+        what = e["category"] ? "day, amount and category" : "day and amount"
+        e.merge!("status" => "review", "reason" => "MoneyWiz already has a record with the same #{what}: #{same.map { |t| t['description'] }.uniq.join(', ')}",
+                 "candidates" => (e["candidates"] + same).uniq { |t| t["gid"] })
+      end
+    end
+
     def classify_unmatched(entry, taken = {})
       entry["candidates"] = entry["candidates"].reject { |t| taken[t["gid"]] }
       if !entry["candidates"].empty?
         entry.merge("status" => "review", "reason" => "same amount as an existing entry, but no one-to-one match")
-      elsif entry["kind"] != "Payment"
+      elsif !%w[Payment Interest].include?(entry["kind"])
         entry.merge("status" => "new", "reason" => "#{entry['kind']}: created uncategorized with that title; adjust in MoneyWiz later")
       else
         entry.merge("status" => "new", "reason" => "no plausible existing transaction")
@@ -681,7 +737,7 @@ module MoneyWizImport
   end
 
   class Runner
-    PLAN_CONFIG_KEYS = %w[database timezone accounts ibank_accounts match_days payees].freeze
+    PLAN_CONFIG_KEYS = %w[database timezone accounts ibank_accounts match_days payees interest_category].freeze
 
     def initialize(config, state_path: File.join(PRIVATE, "ledger.json"), snapshotter: nil, opener: nil)
       @config, @state_path = config, state_path
@@ -970,24 +1026,106 @@ module MoneyWizImport
 
     OVERLAP_DAYS = 14
 
-    # Writes the browser script for the next download. Without --from it starts two
-    # weeks before the previous download ended, or at the earliest operation that
+    # Writes private/ibank/fetch.js, the browser script for the next download. Every
+    # run of the CLI does it, so the script is always ready. Without --from it starts
+    # two weeks before the previous download ended, or at the earliest operation that
     # download showed as unposted when that is earlier. The bank lists some card
     # payments only when it posts them, under the purchase day: one of 30 November
     # first appeared on 10 December. Rows seen before are recognized by entry ID.
+    # With no earlier download the script covers the last 30 days. It always ends
+    # on the day it runs.
     def self.fetch_script(from, directory: IBANK, today: Date.today)
       previous = latest_ibank(directory)
       if previous && !from
         unposted = IbankStatement.new(previous).transactions.select { |t| MoneyWizImport.unposted?(t) }.map { |t| t["occurred"][0, 10] }
         from = [(Date.iso8601(File.basename(previous)[IBANK_NAME, 1]) - OVERLAP_DAYS).iso8601, *unposted].min
       end
-      raise Error, "No earlier download in #{directory}; pass --from YYYY-MM-DD" unless from
-      first = Date.iso8601(from)
-      raise Error, "--from #{from} is after today" if first > today
+      raise Error, "--from #{from} is after today" if from && Date.iso8601(from) > today
       script = File.join(directory, "fetch.js")
       FileUtils.mkdir_p(directory, mode: 0o700)
-      File.write(script, File.read(File.join(ROOT, "ibank_fetch.js")).gsub("__FROM__", first.iso8601).gsub("__TO__", today.iso8601), perm: 0o600)
+      source = File.read(File.join(ROOT, "ibank_fetch.js"))
+      File.write(script, from ? source.gsub("__FROM__", Date.iso8601(from).iso8601) : source, perm: 0o600)
       [script, File.join(directory, "statements-#{today.iso8601}.json")]
+    end
+
+    SIGN_IN_WAIT = 15 * 60
+
+    # Runs fetch.js in your everyday Google Chrome, in its ibank.bog.ge tab (opened
+    # if missing), once you are signed in there. A separate Chrome profile driven
+    # through DevTools does not work: the bank's sign-in form stays empty there.
+    # Chrome runs it through AppleScript, which needs View > Developer > Allow
+    # JavaScript from Apple Events. Nothing here sees the password or the code.
+    def self.download(directory: IBANK)
+      script, output = fetch_script(nil, directory: directory)
+      chrome_js(nil)
+      puts "Sign in at ibank.bog.ge in the Chrome tab that opened. Waiting..."
+      probe = %(fetch("https://ibank.bog.ge/rest/rb?serviceId=ACCOUNTS_GET_ACCOUNTS_AND_DETAILS", {headers: {accept: "application/json"}, credentials: "include"}).then(r => r.ok ? r.json() : {}).then(j => !!j.result).catch(() => false))
+      deadline = Time.now + SIGN_IN_WAIT
+      until chrome_js(probe) == true
+        raise Error, "Not signed in after #{SIGN_IN_WAIT / 60} minutes" if Time.now > deadline
+        sleep 3
+      end
+      puts "Signed in. Downloading..."
+      result = chrome_js("(\n#{File.read(script)}\n)()", wait: 600)
+      raise Error, "The download returned nothing" unless result.is_a?(Hash) && result["rows"]
+      MoneyWizImport.write_json(output, result)
+      puts "Saved #{result['rows'].size} operations to #{output}"
+      output
+    end
+
+    CHROME_TAB = <<~APPLESCRIPT
+      on run argv
+        tell application "Google Chrome"
+          set found to missing value
+          repeat with w in windows
+            repeat with t in tabs of w
+              if URL of t contains "ibank.bog.ge" then
+                set found to t
+                exit repeat
+              end if
+            end repeat
+            if found is not missing value then exit repeat
+          end repeat
+          if found is missing value then
+            activate
+            if (count of windows) is 0 then make new window
+            tell front window to set found to make new tab with properties {URL:"https://ibank.bog.ge/"}
+            return ""
+          end if
+          if (count of argv) is 0 then return ""
+          return execute found javascript (item 1 of argv)
+        end tell
+      end run
+    APPLESCRIPT
+
+    # Starts an expression (a value or a promise) in the bank tab of Google Chrome
+    # and polls the tab until it settles; returns its value parsed from JSON, or nil
+    # while the tab is between pages. With nil only makes sure the tab exists.
+    def self.chrome_js(expression, wait: 30)
+      run = ->(js) do
+        out, err, status = Open3.capture3("/usr/bin/osascript", "-", *[js].compact, stdin_data: CHROME_TAB)
+        if !status.success?
+          raise Error, "Turn on View > Developer > Allow JavaScript from Apple Events in Google Chrome, then run again (#{err.strip})" if err.include?("Allow JavaScript from Apple Events")
+          raise Error, "Google Chrome: #{err.strip}"
+        end
+        out.strip
+      end
+      return run.(nil) && nil unless expression
+      key = "__moneywiz_#{SecureRandom.hex(4)}"
+      started = run.(%{window.#{key} = ""; Promise.resolve().then(() => (#{expression})).then(v => window.#{key} = JSON.stringify({ok: v}), e => window.#{key} = JSON.stringify({error: String(e && e.message || e)})); "started"})
+      return nil unless started == "started"
+      deadline = Time.now + wait
+      loop do
+        sleep 1
+        value = run.(%{typeof window.#{key} === "string" ? window.#{key} : "gone"})
+        return nil if value == "gone" || value == "missing value"
+        unless value.empty?
+          answer = JSON.parse(value)
+          raise Error, answer["error"] if answer.key?("error")
+          return answer["ok"]
+        end
+        raise Error, "Chrome did not answer in #{wait} seconds" if Time.now > deadline
+      end
     end
 
     # Plans built from exactly this statement, newest first.
@@ -1053,16 +1191,15 @@ module MoneyWizImport
       nil
     end
 
-    # Rows remembered as unposted that this download no longer lists although it
-    # reaches back to their day: the bank dropped the operation or posted it under
-    # another entry ID. Their MoneyWiz records need a look by hand.
-    def self.unposted_gone(bank, ledger, reference)
-      first = bank.select { |b| b["id"].start_with?("bog-v2-") }.map { |b| b["occurred"][0, 10] }.min
-      return [] unless first
-      listed = bank.to_h { |b| [b["id"], true] }
-      ledger.filter_map do |id, record|
+    # Rows remembered as unposted that this download no longer lists, whose
+    # MoneyWiz record no row of the plan or of the ledger has taken over: the
+    # bank dropped the operation. Their MoneyWiz records need a look by hand.
+    def self.unposted_gone(bank, ledger, reference, entries = [])
+      gone = MoneyWizImport.gone_unposted(bank, ledger)
+      taken = entries.filter_map { |e| e["match_gid"] } + ledger.filter_map { |id, r| r["gid"] unless gone.key?(id) }
+      gone.filter_map do |id, record|
+        next if record["gid"] && taken.include?(record["gid"])
         date = record.dig("unposted", "date")
-        next unless date && date >= first && !listed[id]
         t = reference.transactions.find { |x| x["gid"] == record["gid"] }
         { "id" => id, "date" => date, "status" => record["status"], "moneywiz" => t&.slice("date", "cents", "currency", "account", "description", "payee") }
       end
@@ -1105,8 +1242,10 @@ module MoneyWizImport
           resolve PLAN.json       Optional preview: the same recheck with saved decisions, written as resolved.*; no app writes
           release ID              Clear a stuck "dispatching" reservation after confirming MoneyWiz has no such record
           accounts                List account names, currencies, IDs and archive state from a backup
-          fetch-script            Write private/ibank/fetch.js, the script that downloads operations from a
-                                  signed-in ibank.bog.ge tab; --from sets the first day
+          download                Wait until you sign in at ibank.bog.ge in Google Chrome, save the operations
+                                  to private/ibank and import them
+          fetch-script --from DATE  Make private/ibank/fetch.js start on DATE; every other command
+                                  rewrites it with the default start
 
           apply reads decisions.json beside the plan when present; --decisions FILE overrides it.
           resolve requires --decisions FILE. review defaults to private/plan.json.
@@ -1121,8 +1260,15 @@ module MoneyWizImport
         o.on("--from DATE", "fetch-script: first day to download, YYYY-MM-DD") { |v| options[:from] = v }
         o.on("-h", "--help") { puts o; return }
       end
-      parser.parse!(argv)
-      command = argv.shift
+parser.parse!(argv)
+command = argv.shift
+unless command == "fetch-script"
+  begin
+    fetch_script(nil)
+  rescue StandardError => e
+    warn "Could not prepare #{File.join(IBANK, 'fetch.js')}: #{e.message}"
+  end
+end
       if command.nil? || command == "auto"
         raise Error, "The automatic flow takes no files; pass a command to use #{argv.first}" unless argv.empty?
         raise Error, "The automatic flow takes no --out, --decisions, or --snapshot" if options[:out] || options[:decisions] || options[:snapshot]
@@ -1135,7 +1281,11 @@ module MoneyWizImport
         puts "Script: #{script}\nSign in at https://ibank.bog.ge, run the script in that tab and save its result as:\n  #{output}\nThen run moneywiz_import."
         return
       end
-      raise Error, "--from applies only to fetch-script" if options[:from]
+raise Error, "--from applies only to fetch-script" if options[:from]
+if command == "download"
+  raise Error, "download takes no files or options" unless argv.empty? && !(options[:out] || options[:decisions] || options[:snapshot])
+  command, argv = "import", [download]
+end
       raise Error, parser.to_s unless %w[import plan review resolve apply release accounts].include?(command)
       if %w[apply release review accounts].include?(command) && options[:out] || %w[release review accounts].include?(command) && options[:decisions]
         raise Error, "--out applies only to import, plan, and resolve; --decisions is not applicable to #{command}"
@@ -1209,7 +1359,7 @@ module MoneyWizImport
                "sources" => source_files, "categories" => reference.category_paths.values.uniq.sort,
                "config_path" => File.expand_path(options[:config]),
                "config" => config, "decisions" => decisions, "category_overrides" => overrides, "merchant_rules" => rules,
-               "learned_merchants" => planner.aliases, "unposted_gone" => unposted_gone(bank, runner.ledger, reference),
+               "learned_merchants" => planner.aliases, "unposted_gone" => unposted_gone(bank, runner.ledger, reference, entries),
                "summary" => entries.group_by { |e| e["status"] }.transform_values(&:size), "entries" => entries }
       options[:out] ||= command == "import" ? File.join(PRIVATE, "imports", "#{Time.now.utc.strftime('%Y%m%dT%H%M%S')}-#{plan['id'][0, 6]}", "plan.json") : File.join(PRIVATE, "plan.json")
       raise Error, "--out must end in .json" unless options[:out].end_with?(".json")

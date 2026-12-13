@@ -2,12 +2,14 @@
 // requests its Operations page makes. It runs inside a tab that is already signed
 // in at https://ibank.bog.ge; it only reads, and it sends no credentials anywhere.
 //
-// `moneywiz_import fetch-script` fills in the two dates below and writes the result
-// to private/ibank/fetch.js. Run that file in the tab (Chrome DevTools MCP:
-// evaluate_script with sourcePath, and filePath private/ibank/statements-<to>.json).
+// Every run of moneywiz_import copies this file to private/ibank/fetch.js with the
+// first day filled in, so that copy is always ready. Run it in the tab (Chrome
+// DevTools MCP: evaluate_script with sourcePath, and filePath
+// private/ibank/statements-<today>.json). Run as is, it covers the last 30 days.
 async () => {
-  const FROM = "__FROM__"; // first day, YYYY-MM-DD
-  const TO = "__TO__"; // last day, YYYY-MM-DD
+  const local = (ms) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const TO = local(Date.now()); // last day: today
+  const FROM = /^\d{4}-\d{2}-\d{2}$/.test("__FROM__") ? "__FROM__" : local(Date.now() - 30 * 86400000); // first day
   const FIELDS = "clientKey,prodGroup,docKey,entryId,essId,operationTitle,nominationOriginal,beneficiary,docNomination,nomination,merchantId,essServiceId,groupImageId,postDate,authDate,operationDate,bonusPoint,status,canCopy,amount,ccy,merchantName,entryGroupNameId,sourceEntryGroup,bonusInfo,cashbackAmount,productName,entryType,printSwift,isInternalOperation,transferBankBic,printFormType,merchantNameInt,counterPartyClient,hasTransferBack,cardLastDigits,accountKey,pfmId,pfmCatId,pfmCatName,pfmParentCatId,pfmParentCatName,bonusType,bonusRate,cashback";
   const headers = { accept: "application/json", "client-language": "EN", "accept-language": "EN" };
   const get = async (url) => {
