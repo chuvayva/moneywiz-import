@@ -71,6 +71,21 @@ class ReviewTest < Minitest::Test
     assert_equal @plan["entries"][0]["description"], evaluate("plan.entries[0].description")
   end
 
+  def test_date_of_a_row_imported_unposted_is_shown_in_the_table
+    @plan["entries"] << entry("moved-1", "existing", "date_check" => { "was" => "2026-08-31", "moved" => true }, "matched_transaction" => @candidate.merge("date" => "2026-08-31"))
+    @plan["entries"] << entry("same-1", "existing", "date_check" => { "was" => "2026-09-01", "moved" => false }, "bank_status" => "A")
+    @plan["unposted_gone"] = [{ "id" => "bog-v2-7", "date" => "2026-09-01", "status" => "imported", "moneywiz" => { "cents" => -500, "currency" => "GEL", "account" => "Solo ლ", "description" => "Lost" } }]
+    @browser.go_to("file://#{MoneyWizImport::CLI.render_review(@plan, @path)}")
+    assert_equal "Moved from 2026-08-31", evaluate(%(document.querySelector('tr[data-id="moved-1"] td.date .badge').textContent))
+    assert_includes evaluate(%(document.querySelector('tr[data-id="same-1"] td.date').textContent)), "Not posted yetWas unposted · same date"
+    assert_includes evaluate("document.getElementById('date-notes').textContent"), "1 record was imported before the bank posted it and now has another date"
+    assert_includes evaluate("document.getElementById('date-notes').textContent"), "-5.00 GEL · Lost"
+    click("#date-notes button")
+    assert_equal ["moved-1"], evaluate("[...document.querySelectorAll('#rows tr')].map(r=>r.dataset.id)")
+    open_record("moved-1")
+    assert_includes evaluate("document.getElementById('inspector').textContent"), "Moved from 2026-08-31 to 2026-09-01 · MoneyWiz record on 2026-08-31"
+  end
+
   def test_defer_restores_from_localstorage_and_round_trips_to_ruby
     open_record("new-1")
     action("defer")

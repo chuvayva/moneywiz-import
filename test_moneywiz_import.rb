@@ -572,15 +572,42 @@ class MoneyWizImportTest < Minitest::Test
       script, output = M::CLI.fetch_script(nil, directory: ibank, today: Date.new(2026, 12, 20))
       assert_equal File.join(ibank, "statements-2026-12-20.json"), output
       source = File.read(script)
-      assert_includes source, 'FROM = "2026-12-03"'
+      assert_includes source, 'FROM = "2026-11-26"'
       assert_includes source, 'TO = "2026-12-20"'
       refute_includes source, "__"
       assert_includes File.read(M::CLI.fetch_script("2026-12-15", directory: ibank, today: Date.new(2026, 12, 20)).first), 'FROM = "2026-12-15"'
       assert_raises(M::Error) { M::CLI.fetch_script("2026-12-21", directory: ibank, today: Date.new(2026, 12, 20)) }
+      ibank_file(ibank, [ibank_row("1", amount: "-5", nomination: "Payment - old hold", status: "F", operationDate: "2026-11-20T00:00:00")], name: "statements-2026-12-10.json")
+      assert_includes File.read(M::CLI.fetch_script(nil, directory: ibank, today: Date.new(2026, 12, 20)).first), 'FROM = "2026-11-20"'
       assert_equal older, older.tap { File.delete(newer) }.then { M::CLI.latest_ibank(ibank) }
     ensure
       $stdin = STDIN
     end
+  end
+
+  def test_row_imported_unposted_is_marked_and_its_date_is_checked_on_later_imports
+    with_fake_application(banks: [bank(bank_status: "A")]) do |dir, plan, _, snapshots, opener|
+      runner = M::Runner.new(@config, state_path: File.join(dir, "ledger.json"), snapshotter: snapshots, opener: opener)
+      capture_io { runner.apply(plan) }
+      assert_equal({ "date" => "2026-09-01" }, runner.ledger.dig("bank1", "unposted"))
+    end
+    ledger = { "bank1" => { "status" => "imported", "gid" => "app1", "unposted" => { "date" => "2026-09-01" } } }
+    same = plan([bank(bank_status: "P")], [transaction], ledger: ledger).first
+    assert_equal({ "was" => "2026-09-01", "moved" => false }, same["date_check"])
+    moved = plan([bank(date: "2026-09-02", bank_status: "P")], [transaction], ledger: ledger).first
+    assert_equal ["existing", { "was" => "2026-09-01", "moved" => true }], moved.values_at("status", "date_check")
+    refute plan([bank], [transaction], ledger: { "bank1" => { "status" => "imported", "gid" => "app1" } }).first.key?("date_check")
+  end
+
+  def test_unposted_rows_the_bank_no_longer_lists_are_reported_within_the_download_range
+    reference = FakeReference.new([@account], [transaction], {})
+    ledger = { "bog-v2-1" => { "status" => "imported", "gid" => "app1", "unposted" => { "date" => "2026-09-03" } },
+               "bog-v2-2" => { "status" => "imported", "gid" => "app1", "unposted" => { "date" => "2026-08-20" } },
+               "bog-v2-3" => { "status" => "imported", "gid" => "app1", "unposted" => { "date" => "2026-09-01" } },
+               "bog-v2-4" => { "status" => "imported", "gid" => "app1" } }
+    gone = M::CLI.unposted_gone([bank(id: "bog-v2-3"), bank(id: "bog-v2-9", date: "2026-09-05")], ledger, reference)
+    assert_equal [["bog-v2-1", "2026-09-03", "Groceries"]], gone.map { |g| [g["id"], g["date"], g.dig("moneywiz", "description")] }
+    assert_empty M::CLI.unposted_gone([bank], ledger, reference)
   end
 
   def with_fake_application(banks: [bank])

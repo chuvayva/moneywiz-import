@@ -237,7 +237,11 @@ the same way it reads a statement.
 
    The command writes `private/ibank/fetch.js` and prints the path for the result,
    `private/ibank/statements-YYYY-MM-DD.json`, named by today's date. Without
-   `--from`, the download starts 7 days before the previous one ended.
+   `--from`, the download starts 14 days before the previous one ended, or at the
+   earliest operation the previous download showed as unposted when that is
+   earlier. The bank lists some card payments only when it posts them, under the
+   purchase day, so a download that starts at the previous one's last day misses
+   them. Rows seen before are recognized by their entry ID.
 2. Sign in at `https://ibank.bog.ge` yourself. The script needs no password or
    code. The bank ends an idle session after about 10 minutes.
 3. Run `private/ibank/fetch.js` in that tab and save what it returns to the printed
@@ -253,9 +257,23 @@ How a download differs from a statement:
 
 - Each row's ID is `bog-v2-` plus the bank's entry ID, so two equal purchases at one
   merchant are separate rows and never "indistinguishable".
-- Operations the bank has not posted yet have status `A` in the download. The
+- Operations the bank has not posted yet have a status other than `P` in the
+  download, `A` or `F`. The
   importer includes them like posted ones. The default range overlaps the previous
   download, so each of them is seen again after the bank posts it.
+- The bank can move an operation to another day when it posts it. `apply` marks
+  every row that was unposted at that moment in `private/ledger.json` with the
+  day the row had, which is the day of its MoneyWiz record. Each later import
+  compares that day with the row's current day. The Purchase date column of the
+  review page shows `Moved from 2026-12-10` when the days differ and `Was
+  unposted · same date` when they agree. A notice above the table counts the moved
+  rows, and its **Show** button lists them. The importer does not change the
+  MoneyWiz record. Change its date in the app by hand. Amounts are not compared.
+- A marked row that the bank no longer lists, although the download reaches back
+  to its day, is named in the same notice and in the terminal. The bank dropped
+  the operation or posted it under another entry ID. In the second case the
+  operation appears as a New row with the same amount, and importing it would
+  duplicate the record.
 - `ibank_accounts` in `config.json` maps the bank's sub-account key to a MoneyWiz
   account. Each currency of the multi-currency account has its own key. The keys
   and their names are in the `accounts` list at the top of every download. A row

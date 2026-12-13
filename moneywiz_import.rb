@@ -99,6 +99,20 @@ module MoneyWizImport
       "payment_code" => description[/payment code\s*-\s*(\d+)/i, 1] }
   end
 
+  # The bank can move an operation to another day when it posts it. A row that
+  # reaches the ledger while still unposted (any status but "P") keeps the day it had
+  # then, which is the day its MoneyWiz record got; later imports compare the
+  # two. The first sighting wins. Amounts are not compared.
+  def self.unposted?(row)
+    row["bank_status"] && row["bank_status"] != "P"
+  end
+
+  def self.mark_unposted(state, entry)
+    record = state[entry["id"]]
+    return unless record && unposted?(entry) && !record["unposted"]
+    record["unposted"] = { "date" => entry["occurred"][0, 10] }
+  end
+
   # SQLite's online backup includes committed WAL pages. The source is read-only;
   # every SELECT used for reconciliation runs against the resulting copy.
   class Snapshot
@@ -497,6 +511,8 @@ module MoneyWizImport
         mark = @reference.marker(b["id"])
         marked = resolve_marker(b, mark)
         remembered = @ledger[b["id"]]
+        was = remembered&.dig("unposted", "date")
+        entry["date_check"] = { "was" => was, "moved" => was != b["occurred"][0, 10] } if was
         mapped = remembered && mapped_transaction(b, remembered)
         if marked
           entry.merge("status" => "existing", "reason" => "import marker", "match_gid" => marked["gid"])
@@ -786,6 +802,7 @@ module MoneyWizImport
             state[entry["id"]] = { "status" => "skipped" }
           end
         end
+        current.each { |entry| MoneyWizImport.mark_unposted(state, entry) }
         # Remember both "always" and declined merchant category answers.
         save(state, merchant_rules.merge(rules))
         count = 0
@@ -805,6 +822,7 @@ module MoneyWizImport
             # transaction has nothing new to remember.
             if entry["match_gid"] && state.dig(entry["id"], "status") != "imported"
               state[entry["id"]] = { "status" => "matched", "gid" => entry.fetch("match_gid") }
+              MoneyWizImport.mark_unposted(state, entry)
               save(state)
             end
             next
@@ -849,6 +867,7 @@ module MoneyWizImport
           end
           raise Error, "Save unconfirmed for #{entry['id']}. Stopped; reservation retained. Re-plan to reconcile, do not delete the ledger." unless verified
           state[entry["id"]] = { "status" => "imported", "gid" => verified.fetch("gid") }
+          MoneyWizImport.mark_unposted(state, entry)
           save(state)
           count += 1
           puts "Verified #{count}/#{shown.size}: #{entry['occurred'][0, 10]} #{MoneyWizImport.money(entry['cents'])} #{entry['currency']}"
@@ -949,12 +968,19 @@ module MoneyWizImport
       nil
     end
 
-    # Writes the browser script for the next download. Without --from it starts a
-    # week before the previous download ended: operations the bank had not posted
-    # then are picked up now, and the rest are recognized by their entry IDs.
+    OVERLAP_DAYS = 14
+
+    # Writes the browser script for the next download. Without --from it starts two
+    # weeks before the previous download ended, or at the earliest operation that
+    # download showed as unposted when that is earlier. The bank lists some card
+    # payments only when it posts them, under the purchase day: one of 30 November
+    # first appeared on 10 December. Rows seen before are recognized by entry ID.
     def self.fetch_script(from, directory: IBANK, today: Date.today)
       previous = latest_ibank(directory)
-      from ||= (Date.iso8601(File.basename(previous)[IBANK_NAME, 1]) - 7).iso8601 if previous
+      if previous && !from
+        unposted = IbankStatement.new(previous).transactions.select { |t| MoneyWizImport.unposted?(t) }.map { |t| t["occurred"][0, 10] }
+        from = [(Date.iso8601(File.basename(previous)[IBANK_NAME, 1]) - OVERLAP_DAYS).iso8601, *unposted].min
+      end
       raise Error, "No earlier download in #{directory}; pass --from YYYY-MM-DD" unless from
       first = Date.iso8601(from)
       raise Error, "--from #{from} is after today" if first > today
@@ -1025,6 +1051,21 @@ module MoneyWizImport
       puts "No plan exists for this statement yet."
       return ["import", [report]] if confirm("Import it and open the review page?")
       nil
+    end
+
+    # Rows remembered as unposted that this download no longer lists although it
+    # reaches back to their day: the bank dropped the operation or posted it under
+    # another entry ID. Their MoneyWiz records need a look by hand.
+    def self.unposted_gone(bank, ledger, reference)
+      first = bank.select { |b| b["id"].start_with?("bog-v2-") }.map { |b| b["occurred"][0, 10] }.min
+      return [] unless first
+      listed = bank.to_h { |b| [b["id"], true] }
+      ledger.filter_map do |id, record|
+        date = record.dig("unposted", "date")
+        next unless date && date >= first && !listed[id]
+        t = reference.transactions.find { |x| x["gid"] == record["gid"] }
+        { "id" => id, "date" => date, "status" => record["status"], "moneywiz" => t&.slice("date", "cents", "currency", "account", "description", "payee") }
+      end
     end
 
     def self.sources(paths)
@@ -1168,7 +1209,7 @@ module MoneyWizImport
                "sources" => source_files, "categories" => reference.category_paths.values.uniq.sort,
                "config_path" => File.expand_path(options[:config]),
                "config" => config, "decisions" => decisions, "category_overrides" => overrides, "merchant_rules" => rules,
-               "learned_merchants" => planner.aliases,
+               "learned_merchants" => planner.aliases, "unposted_gone" => unposted_gone(bank, runner.ledger, reference),
                "summary" => entries.group_by { |e| e["status"] }.transform_values(&:size), "entries" => entries }
       options[:out] ||= command == "import" ? File.join(PRIVATE, "imports", "#{Time.now.utc.strftime('%Y%m%dT%H%M%S')}-#{plan['id'][0, 6]}", "plan.json") : File.join(PRIVATE, "plan.json")
       raise Error, "--out must end in .json" unless options[:out].end_with?(".json")
@@ -1180,6 +1221,11 @@ module MoneyWizImport
         end
       end
       puts JSON.pretty_generate(plan["summary"])
+      moved = entries.select { |e| e.dig("date_check", "moved") }
+      puts "Imported unposted, then moved by the bank to another day: #{moved.size}" unless moved.empty?
+      moved.each { |e| puts "  #{e['date_check']['was']} -> #{e['occurred'][0, 10]}  #{MoneyWizImport.money(e['cents'])} #{e['currency']}  #{e['payee']}" }
+      puts "Imported unposted and no longer listed by the bank: #{plan['unposted_gone'].size}" unless plan["unposted_gone"].empty?
+      plan["unposted_gone"].each { |g| puts "  #{g['date']}  #{g['id']}  #{g.dig('moneywiz', 'description')}" }
       html = render_review(plan, options[:out])
       puts "Plan: #{File.expand_path(options[:out])}\nCSV: #{File.expand_path(csv_path)}\nReview UI: #{html}\nNo MoneyWiz transactions were created."
       open_review(html) if options[:open] == true || command == "import" && options[:open] != false

@@ -17,10 +17,13 @@ async () => {
   };
   // The upper bound is the start of the day after TO, so TO itself is covered.
   const after = new Date(Date.parse(TO + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+  // The bank compares in UTC and dates its operations at Tbilisi midnight, which is
+  // the evening before in UTC. A lower bound at FROM itself drops the whole first day.
+  const before = new Date(Date.parse(FROM + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
   const page = (cursor) =>
     "https://ibank.bog.ge/rest/transactional/statements?accountKeys=&amountLowerBound=null&amountUpperBound=null&blocked=N&cardIds=" +
     "&includeFields=" + encodeURIComponent(FIELDS) + "&income=N&limit=100&nomination=" +
-    "&operationDateTimeLowerBound=" + encodeURIComponent(FROM + "T00:00:00.000Z") +
+    "&operationDateTimeLowerBound=" + encodeURIComponent(before + "T00:00:00.000Z") +
     "&operationDateTimeUpperBound=" + encodeURIComponent(after + "T00:00:00.000Z") + "&outcome=N&pfmCatIds=" +
     (cursor ? "&searchAndSort=" + encodeURIComponent(cursor) : "") +
     "&sortFields=operationDate%2CdocKey%26order%3DDESC";
@@ -44,7 +47,7 @@ async () => {
     cursor = next;
     await new Promise((resolve) => setTimeout(resolve, 700));
   }
-  // The day filter is by operation date and rows can sit a few days outside it.
+  // The request starts a day early, and rows can sit a few days outside it.
   const wanted = rows.filter((row) => row.operationDate.slice(0, 10) >= FROM);
   return { type: "bog-ibank-statements", version: 1, fetched_at: new Date().toISOString(), from: FROM, to: TO, accounts, rows: wanted };
 }
